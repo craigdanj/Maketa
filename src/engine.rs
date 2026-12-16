@@ -1,21 +1,33 @@
-//! One note: a bank of decaying oscillators, one for each partial of each
-//! string, plus the hammer's knock and the damper's thud.
+//! One note, simulated: a felt hammer thrown at the note's 1–3 strings, the
+//! strings ringing in their normal modes and pulling on the bridge, and the
+//! bridge passing that force to the soundboard.
 //!
-//! Each partial of a struck string is two things at once. The strings start
-//! moving together and push hard on the bridge, so that motion (the *prompt
-//! sound*) is loud and dies quickly. Small differences between the 2–3
-//! strings of a note soon put them out of step; their slower, quieter motion
-//! (the *aftersound*) rings on. So every partial gets a prompt mode at the
-//! strings' mean pitch and an aftersound mode per string at that string's own
-//! pitch: the classic double decay, with the beating of real unisons.
+//! - **Strings** are modal: every partial of every string is a damped
+//!   oscillator at the stiff string's frequency. The 2–3 strings of a note
+//!   are coupled through the bridge ([`physics::coupled_modes`]): moving
+//!   together they lose energy to the board fast (the prompt sound); out of
+//!   step they hardly move the bridge and ring on (the aftersound). How much
+//!   of each, and how they beat, follows from the unison tuning and the
+//!   board's admittance at each partial, which is bumpy, so every partial
+//!   decays at its own rate, as in real pianos. A weak sideways
+//!   (horizontal) polarisation adds a long, quiet tail.
+//! - **The hammer** is simulated sample by sample (four sub-steps) while it
+//!   touches the strings: felt that stiffens as it's squeezed (F = K·δᵖ,
+//!   with hysteresis) pushing on the strings' actual motion. Brightness,
+//!   attack shape and loudness all follow from how hard it's thrown;
+//!   treble hammers can bounce and touch twice.
+//! - **Longitudinal force**: a string stretches as it swings; the extra
+//!   tension (∝ slope²) pulls on the bridge too, adding the metallic,
+//!   inharmonic edge of loud bass notes and their "phantom" partials.
 
 use crate::model::{LN_1000, PianoModel};
+use crate::physics::{Board, C64, HammerSpec, StringSpec, coupled_modes, hammer_speed};
 use ichos::voices::{NoteState, Voice};
-use std::f32::consts::{PI, TAU};
+use std::f32::consts::TAU;
 
 /// Most partials per string.
 pub const MAX_PARTIALS: usize = 120;
-/// Modes one strike adds: a prompt mode, then an aftersound mode per string.
+/// Modes one strike can add: per partial, one per string plus the sideways one.
 pub const MODES_PER_STRIKE: usize = MAX_PARTIALS * 4;
 const LANES: usize = 8;
 /// Room for a fresh strike while the last one on the same key rings out.
@@ -23,15 +35,25 @@ const BLOCKS: usize = MODES_PER_STRIKE * 2 / LANES;
 pub const MAX_MODES: usize = BLOCKS * LANES;
 /// Most frames rendered in one go (the voice manager's control rate).
 pub const MAX_CHUNK: usize = 64;
-/// Modes below this amplitude are dropped (about −110 dBFS).
-const SILENCE: f32 = 3e-6;
-/// Samples between passes that drop silent modes.
+/// Modes below this amplitude are dropped.
+const SILENCE: f32 = 2e-6;
 const CULL_EVERY: u32 = 128;
-/// Note level at full velocity before the model's and the user's gain.
-const NOTE_LEVEL: f32 = 0.065;
-/// Level of the synthetic knock and release noise against the notes.
-const KNOCK_LEVEL: f32 = 0.05;
-const RELEASE_LEVEL: f32 = 0.006;
+/// Soundboard zones a note can feed: bass, middle and treble bridge.
+pub const ZONES: usize = 3;
+/// Keys at the centre of each zone.
+pub const ZONE_KEYS: [f32; ZONES] = [33.0, 60.0, 87.0];
+
+/// How much of a note at `key` reaches each soundboard zone.
+pub fn zone_weights(key: f32) -> [f32; ZONES] {
+    let k = key.clamp(ZONE_KEYS[0], ZONE_KEYS[2]);
+    if k <= ZONE_KEYS[1] {
+        let t = (k - ZONE_KEYS[0]) / (ZONE_KEYS[1] - ZONE_KEYS[0]);
+        [1.0 - t, t, 0.0]
+    } else {
+        let t = (k - ZONE_KEYS[1]) / (ZONE_KEYS[2] - ZONE_KEYS[1]);
+        [0.0, 1.0 - t, t]
+    }
+}
 
 /// A small, fast random generator (xorshift32).
 #[derive(Debug, Clone, Copy)]
@@ -39,7 +61,6 @@ pub struct Rng(u32);
 
 impl Rng {
     pub fn new(seed: u32) -> Self {
-        // mix the seed so nearby seeds give unrelated sequences
         let mut x = seed.wrapping_mul(0x9E37_79B9) ^ 0x85EB_CA6B;
         x ^= x >> 16;
         Self(x.max(1))
@@ -67,22 +88,40 @@ impl Rng {
         self.uniform() * 2.0 - 1.0
     }
 
-    /// Roughly normal, mean 0, deviation 1 (sum of four uniforms).
+    /// Roughly normal, mean 0, deviation 1.
     pub fn normal(&mut self) -> f32 {
         (self.uniform() + self.uniform() + self.uniform() + self.uniform() - 2.0) * 1.732
     }
 }
 
-/// Damped complex oscillators, eight to a block so the update vectorises.
-/// Mode `i` is `(re, im)`, rotated and shrunk by `(c, s)` every sample;
-/// the output is the sum of the `im` parts.
+type Lanes = Box<[[f32; LANES]]>;
+
+/// Damped complex oscillators, eight to a block so updates vectorise.
+///
+/// Each mode's state z turns by its per-sample multiplier `(c, s)`. While a
+/// hammer is in contact each mode is also driven (`inj`), and read with
+/// complex weights: `ow` for the bridge force, `cw` for the displacement
+/// the hammer feels. Once contact ends the output weights are folded into
+/// the states, and the bridge force is just the sum of their imaginary parts.
 #[derive(Clone)]
-struct Bank {
-    re: Box<[[f32; LANES]]>,
-    im: Box<[[f32; LANES]]>,
-    c: Box<[[f32; LANES]]>,
-    s: Box<[[f32; LANES]]>,
+pub struct Bank {
+    re: Lanes,
+    im: Lanes,
+    c: Lanes,
+    s: Lanes,
+    /// The mode's own rate: decay (≤ 0) and angular frequency (rad/s).
+    rate_re: Lanes,
+    rate_im: Lanes,
+    ow_re: Lanes,
+    ow_im: Lanes,
+    cw_re: Lanes,
+    cw_im: Lanes,
+    in_re: Lanes,
+    in_im: Lanes,
     len: usize,
+    blocks: usize,
+    /// Some modes still have output weights to fold.
+    unfolded: bool,
 }
 
 impl std::fmt::Debug for Bank {
@@ -91,65 +130,186 @@ impl std::fmt::Debug for Bank {
     }
 }
 
+#[inline]
+fn at(i: usize) -> (usize, usize) {
+    (i / LANES, i % LANES)
+}
+
 impl Bank {
-    fn new() -> Self {
-        let zeros = || vec![[0.0f32; LANES]; BLOCKS].into_boxed_slice();
+    pub fn with_capacity(modes: usize) -> Self {
+        let blocks = modes.div_ceil(LANES);
+        let z = || vec![[0.0f32; LANES]; blocks].into_boxed_slice();
         Self {
-            re: zeros(),
-            im: zeros(),
-            c: zeros(),
-            s: zeros(),
+            re: z(),
+            im: z(),
+            c: z(),
+            s: z(),
+            rate_re: z(),
+            rate_im: z(),
+            ow_re: z(),
+            ow_im: z(),
+            cw_re: z(),
+            cw_im: z(),
+            in_re: z(),
+            in_im: z(),
             len: 0,
+            blocks,
+            unfolded: false,
         }
     }
 
-    fn clear(&mut self) {
-        for b in 0..self.len.div_ceil(LANES) {
-            self.re[b] = [0.0; LANES];
-            self.im[b] = [0.0; LANES];
-            self.c[b] = [0.0; LANES];
-            self.s[b] = [0.0; LANES];
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    pub fn capacity(&self) -> usize {
+        self.blocks * LANES
+    }
+
+    fn arrays(&mut self) -> [&mut Lanes; 12] {
+        [
+            &mut self.re,
+            &mut self.im,
+            &mut self.c,
+            &mut self.s,
+            &mut self.rate_re,
+            &mut self.rate_im,
+            &mut self.ow_re,
+            &mut self.ow_im,
+            &mut self.cw_re,
+            &mut self.cw_im,
+            &mut self.in_re,
+            &mut self.in_im,
+        ]
+    }
+
+    pub fn clear(&mut self) {
+        let n = self.len.div_ceil(LANES);
+        for a in self.arrays() {
+            for b in a[..n].iter_mut() {
+                *b = [0.0; LANES];
+            }
         }
         self.len = 0;
+        self.unfolded = false;
     }
 
-    /// Adds a mode. `omega` in radians per sample, `decay` per sample.
-    #[inline]
-    fn push(&mut self, amp: f32, phase: f32, omega: f32, decay: f32) {
-        if self.len == MAX_MODES {
-            return;
+    /// Adds a mode at rest. `rate` is its complex rate (1/s, rad/s).
+    pub fn push(&mut self, rate: C64, sr: f32, ow: C64, cw: C64, inj: C64) -> bool {
+        if self.len == self.capacity() {
+            return false;
         }
-        let (b, l) = (self.len / LANES, self.len % LANES);
-        self.re[b][l] = amp * phase.cos();
-        self.im[b][l] = amp * phase.sin();
-        self.c[b][l] = decay * omega.cos();
-        self.s[b][l] = decay * omega.sin();
+        let (b, l) = at(self.len);
+        self.re[b][l] = 0.0;
+        self.im[b][l] = 0.0;
+        self.rate_re[b][l] = rate.re as f32;
+        self.rate_im[b][l] = rate.im as f32;
+        let p = rate.scale(1.0 / sr as f64).exp();
+        self.c[b][l] = p.re as f32;
+        self.s[b][l] = p.im as f32;
+        self.ow_re[b][l] = ow.re as f32;
+        self.ow_im[b][l] = ow.im as f32;
+        self.cw_re[b][l] = cw.re as f32;
+        self.cw_im[b][l] = cw.im as f32;
+        self.in_re[b][l] = inj.re as f32;
+        self.in_im[b][l] = inj.im as f32;
         self.len += 1;
+        self.unfolded = true;
+        true
     }
 
-    /// Removes mode `i` by moving the last one into its place.
     fn remove(&mut self, i: usize) {
         let last = self.len - 1;
-        let (b, l) = (i / LANES, i % LANES);
-        let (lb, ll) = (last / LANES, last % LANES);
-        self.re[b][l] = self.re[lb][ll];
-        self.im[b][l] = self.im[lb][ll];
-        self.c[b][l] = self.c[lb][ll];
-        self.s[b][l] = self.s[lb][ll];
-        self.re[lb][ll] = 0.0;
-        self.im[lb][ll] = 0.0;
-        self.c[lb][ll] = 0.0;
-        self.s[lb][ll] = 0.0;
+        let (b, l) = at(i);
+        let (lb, ll) = at(last);
+        for a in self.arrays() {
+            a[b][l] = a[lb][ll];
+            a[lb][ll] = 0.0;
+        }
         self.len = last;
     }
 
-    /// Adds `out.len()` (≤ [`MAX_CHUNK`]) samples of the bank's sound to `out`.
+    /// One sample while being driven by `drive`: returns the weighted output
+    /// and the weighted contact displacement.
+    #[inline]
+    pub fn step_driven(&mut self, drive: f32) -> (f32, f32) {
+        let blocks = self.len.div_ceil(LANES);
+        let mut out = [0.0f32; LANES];
+        let mut con = [0.0f32; LANES];
+        for b in 0..blocks {
+            let (re, im) = (&mut self.re[b], &mut self.im[b]);
+            let (c, s) = (&self.c[b], &self.s[b]);
+            let (ir, ii) = (&self.in_re[b], &self.in_im[b]);
+            let (or, oi) = (&self.ow_re[b], &self.ow_im[b]);
+            let (cr, ci) = (&self.cw_re[b], &self.cw_im[b]);
+            for l in 0..LANES {
+                let r = re[l] + drive * ir[l];
+                let i = im[l] + drive * ii[l];
+                let nr = r * c[l] - i * s[l];
+                let ni = r * s[l] + i * c[l];
+                re[l] = nr;
+                im[l] = ni;
+                // Im(z·w) = Im z·Re w + Re z·Im w
+                out[l] += ni * or[l] + nr * oi[l];
+                con[l] += ni * cr[l] + nr * ci[l];
+            }
+        }
+        (out.iter().sum(), con.iter().sum())
+    }
+
+    /// Where the contact point would be after this sample with no force,
+    /// and how far one unit of force this sample moves it (for solving the
+    /// hammer's force implicitly).
+    pub fn contact_prediction(&self) -> (f32, f32) {
+        let blocks = self.len.div_ceil(LANES);
+        let (mut free, mut gain) = ([0.0f32; LANES], [0.0f32; LANES]);
+        for b in 0..blocks {
+            for l in 0..LANES {
+                let (c, s) = (self.c[b][l], self.s[b][l]);
+                let (cr, ci) = (self.cw_re[b][l], self.cw_im[b][l]);
+                // Im((z·p)·w) and Im((inj·p)·w)
+                let (r, i) = (self.re[b][l], self.im[b][l]);
+                let (pr, pi) = (r * c - i * s, r * s + i * c);
+                free[l] += pi * cr + pr * ci;
+                let (r, i) = (self.in_re[b][l], self.in_im[b][l]);
+                let (pr, pi) = (r * c - i * s, r * s + i * c);
+                gain[l] += pi * cr + pr * ci;
+            }
+        }
+        (free.iter().sum(), gain.iter().sum())
+    }
+
+    /// Folds the output weights into the states, so the plain renderer can
+    /// sum imaginary parts; drops the contact and drive weights.
+    pub fn fold(&mut self) {
+        if !self.unfolded {
+            return;
+        }
+        for i in 0..self.len {
+            let (b, l) = at(i);
+            let (r, im) = (self.re[b][l], self.im[b][l]);
+            let (wr, wi) = (self.ow_re[b][l], self.ow_im[b][l]);
+            self.re[b][l] = r * wr - im * wi;
+            self.im[b][l] = r * wi + im * wr;
+            self.ow_re[b][l] = 1.0;
+            self.ow_im[b][l] = 0.0;
+            self.cw_re[b][l] = 0.0;
+            self.cw_im[b][l] = 0.0;
+            self.in_re[b][l] = 0.0;
+            self.in_im[b][l] = 0.0;
+        }
+        self.unfolded = false;
+    }
+
+    /// Adds `out.len()` (≤ [`MAX_CHUNK`]) samples of the folded bank to `out`.
     #[inline(never)]
-    fn render(&mut self, out: &mut [f32]) {
+    pub fn render(&mut self, out: &mut [f32]) {
         let n = out.len().min(MAX_CHUNK);
         let blocks = self.len.div_ceil(LANES);
-        // per-sample lane sums: keeps each block's state in registers across
-        // the whole chunk, and sums lanes once at the end
         let mut acc = [[0.0f32; LANES]; MAX_CHUNK];
         let acc = &mut acc[..n];
         for (((re, im), c), s) in self.re[..blocks]
@@ -176,23 +336,66 @@ impl Bank {
         }
     }
 
-    /// Shortens every mode's decay by `extra(omega)` per sample.
-    fn damp(&mut self, extra: impl Fn(f32) -> f32) {
-        for i in 0..self.len {
-            let (b, l) = (i / LANES, i % LANES);
-            let (c, s) = (self.c[b][l], self.s[b][l]);
-            let factor = (-extra(s.atan2(c).abs())).exp();
-            self.c[b][l] = c * factor;
-            self.s[b][l] = s * factor;
+    /// Like [`render`](Self::render), but driven every sample by
+    /// `drive[t] · inj` (the folded weights stay as they are).
+    pub fn render_driven(&mut self, drive: &[f32], out: &mut [f32]) {
+        let blocks = self.len.div_ceil(LANES);
+        for (o, &d) in out.iter_mut().zip(drive) {
+            let mut acc = [0.0f32; LANES];
+            for b in 0..blocks {
+                let (re, im) = (&mut self.re[b], &mut self.im[b]);
+                let (c, s) = (&self.c[b], &self.s[b]);
+                let (ir, ii) = (&self.in_re[b], &self.in_im[b]);
+                for l in 0..LANES {
+                    let r = re[l] + d * ir[l];
+                    let i = im[l] + d * ii[l];
+                    let nr = r * c[l] - i * s[l];
+                    let ni = r * s[l] + i * c[l];
+                    re[l] = nr;
+                    im[l] = ni;
+                    acc[l] += ni;
+                }
+            }
+            *o += acc.iter().sum::<f32>();
         }
     }
 
+    /// Sets each mode in `range` to decay faster by `extra(angular freq)`
+    /// (1/s) than its own rate.
+    pub fn set_damping(
+        &mut self,
+        range: std::ops::Range<usize>,
+        sr: f32,
+        extra: impl Fn(f32) -> f32,
+    ) {
+        for i in range.start..range.end.min(self.len) {
+            let (b, l) = at(i);
+            let w = self.rate_im[b][l];
+            let r = ((self.rate_re[b][l] - extra(w.abs())) / sr).exp();
+            let (sn, cs) = (w / sr).sin_cos();
+            self.c[b][l] = r * cs;
+            self.s[b][l] = r * sn;
+        }
+    }
+
+    /// Makes every mode decay faster by `extra` (1/s) from now on.
+    pub fn add_damping(&mut self, sr: f32, extra: f32) {
+        for i in 0..self.len {
+            let (b, l) = at(i);
+            self.rate_re[b][l] -= extra;
+        }
+        self.set_damping(0..self.len, sr, |_| 0.0);
+    }
+
     /// Drops modes that have died away; returns the bank's level.
-    fn cull(&mut self) -> f32 {
+    pub fn cull(&mut self) -> f32 {
+        if self.unfolded {
+            return 1.0; // weights not folded yet: levels aren't comparable
+        }
         let mut energy = 0.0;
         let mut i = 0;
         while i < self.len {
-            let (b, l) = (i / LANES, i % LANES);
+            let (b, l) = at(i);
             let m = self.re[b][l] * self.re[b][l] + self.im[b][l] * self.im[b][l];
             if m < SILENCE * SILENCE {
                 self.remove(i);
@@ -203,128 +406,151 @@ impl Bank {
         }
         energy.sqrt()
     }
-}
 
-/// The partials of one strike, before scaling to the note's level.
-#[derive(Debug, Clone, Copy)]
-pub struct Partials {
-    pub freq: [f32; MAX_PARTIALS],
-    pub amp: [f32; MAX_PARTIALS],
-    pub count: usize,
-    /// Sum of the squared amplitudes.
-    pub energy: f32,
-}
-
-/// The partials of an ideal stiff string struck by a felt hammer: `f1` the
-/// first partial (Hz), `corner` the hammer's corner (Hz), `strike_at` where
-/// it hits, `top` the highest frequency wanted.
-pub fn partials(
-    m: &PianoModel,
-    key: f32,
-    f1: f32,
-    corner: f32,
-    strike_at: f32,
-    top: f32,
-) -> Partials {
-    let b = m.inharmonicity(key);
-    let norm = (1.0 + b).sqrt();
-    let slope = 2.0 * m.hammer_slope;
-    let mut p = Partials {
-        freq: [0.0; MAX_PARTIALS],
-        amp: [0.0; MAX_PARTIALS],
-        count: 0,
-        energy: 0.0,
-    };
-    for n in 1..=MAX_PARTIALS {
-        let nf = n as f32;
-        // tuned so the first partial is in tune
-        let f = f1 * nf * (1.0 + b * nf * nf).sqrt() / norm;
-        if f >= top {
-            break;
-        }
-        // the hammer can't excite partials with a node where it hits
-        let position = (PI * nf * strike_at).sin().abs().max(0.03);
-        let hammer = 1.0 / (1.0 + (f / corner).powf(slope)).sqrt();
-        let r = f / m.radiation_hz;
-        let radiation = r * r / (1.0 + r * r * r * r).sqrt();
-        let timbre = 10f32.powf(m.timbre_at(key, f) / 20.0);
-        let a = position / nf.powf(m.rolloff) * hammer * radiation * timbre;
-        p.freq[p.count] = f;
-        p.amp[p.count] = a;
-        p.energy += a * a;
-        p.count += 1;
-    }
-    p
-}
-
-/// A-weighting (linear, 1 at 1 kHz): how loud a frequency sounds.
-fn a_weight(f: f32) -> f32 {
-    let f2 = f * f;
-    let num = 12_194.0f32.powi(2) * f2 * f2;
-    let den = (f2 + 20.6f32.powi(2))
-        * ((f2 + 107.7f32.powi(2)) * (f2 + 737.9f32.powi(2))).sqrt()
-        * (f2 + 12_194.0f32.powi(2));
-    num / den * 1.258_9
-}
-
-/// Per-key gains that make every key about as loud as middle C at a
-/// mezzo-forte, through the direct sound and the board (`board_power(f)`,
-/// the board's power gain at f): the evenness a piano technician voices in.
-pub fn voicing(m: &PianoModel, board_power: impl Fn(f32) -> f32) -> [f32; 128] {
-    let loudness = |key: f32| {
-        let f1 = 440.0 * ((key - 69.0 + m.stretch_cents(key) / 100.0) / 12.0).exp2();
-        let p = partials(m, key, f1, m.hammer_hz(key, 0.6), m.strike, 16_000.0);
+    /// The modes' total amplitude.
+    pub fn level(&self) -> f32 {
         let mut e = 0.0;
-        for (&f, &a) in p.freq[..p.count].iter().zip(&p.amp[..p.count]) {
-            // a gentle loudness weighting: forte pianos are heard nearer flat
-            let w = a_weight(f).powf(0.35);
-            let heard = m.direct_mix * m.direct_mix + m.body_mix * m.body_mix * board_power(f);
-            e += a * a * w * w * heard;
+        for i in 0..self.len {
+            let (b, l) = at(i);
+            e += self.re[b][l] * self.re[b][l] + self.im[b][l] * self.im[b][l];
         }
-        (e / p.energy.max(1e-12)).sqrt()
-    };
-    let reference = loudness(60.0);
-    let mut gains = [1.0f32; 128];
-    for (key, g) in gains.iter_mut().enumerate() {
-        let k = (key as f32).clamp(21.0, 108.0);
-        // keep a little of the natural fullness of the bass
-        let tilt = (-(k - 60.0) / 12.0 * 0.5 / 20.0 * std::f32::consts::LN_10).exp();
-        // never push the bass above where its physics puts it
-        let most = if k < 60.0 { 1.0 } else { 6.0 };
-        *g = (reference / loudness(k).max(1e-9) * tilt).clamp(0.1, most);
+        e.sqrt()
     }
-    gains
 }
 
 /// How the player and the controls want notes played right now.
 #[derive(Debug, Clone, Copy)]
 pub struct PlayContext<'a> {
     pub model: &'a PianoModel,
+    pub board: &'a Board,
     pub sample_rate: f32,
     /// The model's recorded knock at the host's rate, if it has one.
     pub knock: Option<&'a [f32]>,
-    /// Hammer voicing, in octaves of the hammer's corner frequency.
-    pub brightness: f32,
-    /// Scales the model's dynamic range.
+    /// Multiplies hammer stiffness (voicing).
+    pub hardness: f32,
+    /// Widens or narrows the range of hammer speeds.
     pub dynamics: f32,
     /// Velocity curve exponent (below 1: easier to play loud).
     pub touch: f32,
-    /// Scales decay times.
+    /// Scales the strings' own decay times.
     pub sustain: f32,
     /// Scales the unison detuning.
     pub unison: f32,
     /// Scales the octave stretch.
     pub stretch: f32,
+    /// Scales string–soundboard coupling.
+    pub coupling: f32,
     /// Scales knock, release and pedal noises.
     pub mechanics: f32,
-    /// Scales the keyboard's stereo spread.
-    pub width: f32,
     /// The soft (una corda) pedal is down.
     pub una_corda: bool,
     /// Concert pitch relative to A4 = 440 Hz.
     pub tune: f32,
-    /// Per-key gain that evens out the keyboard (see [`voicing`]).
+    /// Per-key gain that evens out the keyboard.
     pub voicing: &'a [f32; 128],
+    /// Overall gain from bridge force to output.
+    pub level: f32,
+}
+
+/// The hammer, while it's near the strings.
+#[derive(Debug, Clone, Copy, Default)]
+struct Hammer {
+    active: bool,
+    y: f64,
+    v: f64,
+    mass: f64,
+    k: f64,
+    p: f64,
+    alpha: f64,
+    dp_prev: f64,
+    touched: bool,
+    apart: u32,
+    elapsed: u32,
+}
+
+impl Hammer {
+    /// The force over the next sample of `dt` seconds, solved together with
+    /// the strings: they'd reach `free` without it, and every newton moves
+    /// them `gain` further. Solving it implicitly keeps hard treble hammers
+    /// stable.
+    #[inline]
+    fn force(&mut self, dt: f64, free: f64, gain: f64) -> f64 {
+        // compression is a − c·F once the force has acted on both sides
+        let a = self.y + self.v * dt - free;
+        let c = dt * dt / self.mass + gain.max(0.0);
+        let hyst = self.alpha / dt;
+        let k1 = self.k * (1.0 + hyst);
+        let back = self.k * hyst * self.dp_prev;
+        let h = |f: f64| {
+            let d = (a - c * f).max(0.0);
+            f - (k1 * d.powf(self.p) - back)
+        };
+        let f = if a <= 0.0 || h(0.0) >= 0.0 {
+            0.0
+        } else {
+            // h rises with F: bisect, with Newton where it helps
+            let (mut lo, mut hi) = (0.0f64, a / c);
+            let mut f = 0.5 * hi;
+            for _ in 0..40 {
+                let v = h(f);
+                if v > 0.0 {
+                    hi = f
+                } else {
+                    lo = f
+                }
+                let d = (a - c * f).max(1e-30);
+                let slope = 1.0 + k1 * self.p * c * d.powf(self.p - 1.0);
+                let next = f - v / slope;
+                f = if next > lo && next < hi {
+                    next
+                } else {
+                    0.5 * (lo + hi)
+                };
+                if hi - lo < 1e-9 * hi.max(1e-6) {
+                    break;
+                }
+            }
+            f
+        };
+        let d = (a - c * f).max(0.0);
+        self.dp_prev = d.powf(self.p);
+        self.v -= f / self.mass * dt;
+        self.y += self.v * dt;
+        f
+    }
+}
+
+/// A one-pole resonance driven by a real input (for longitudinal modes).
+#[derive(Debug, Clone, Copy, Default)]
+struct Resonator {
+    re: f32,
+    im: f32,
+    c: f32,
+    s: f32,
+    gain: f32,
+}
+
+impl Resonator {
+    fn new(hz: f32, t60: f32, sr: f32) -> Self {
+        let r = (-LN_1000 / (t60 * sr)).exp();
+        let (s, c) = (TAU * hz / sr).sin_cos();
+        Self {
+            re: 0.0,
+            im: 0.0,
+            c: r * c,
+            s: r * s,
+            gain: 1.0 - r,
+        }
+    }
+
+    #[inline]
+    fn tick(&mut self, x: f32) -> f32 {
+        let r = self.re + x * self.gain;
+        let i = self.im;
+        self.re = r * self.c - i * self.s;
+        self.im = r * self.s + i * self.c;
+        self.im
+    }
 }
 
 /// A note to strike at the start of the next render.
@@ -341,47 +567,61 @@ pub struct PianoVoice {
     bank: Bank,
     key: u8,
     strike: Option<Strike>,
-    release: bool,
-    /// The note's level at the last strike (for knock and release noises).
+    hammer: Hammer,
+    /// Output gain for this key (voicing × level).
+    gain: f32,
+    zones: [f32; ZONES],
+    /// The bank's level after the hammer left, for noises.
     strike_level: f32,
-    /// The bank's measured level, for voice stealing.
     measured: f32,
-    ramp_pos: u32,
-    ramp_len: u32,
-    pan: (f32, f32),
-    // synthetic hammer knock: filtered noise burst
+    damper: f32,
+    // longitudinal force: tension² → DC blocker → resonances
+    tension: f32,
+    ea_half: f32,
+    long_amount: f32,
+    long_hp: f32,
+    long_prev: f32,
+    long: [Resonator; 3],
+    // knocks and thuds
     knock_env: f32,
     knock_decay: f32,
     knock_lp: f32,
     knock_coef: f32,
-    // recorded knock
+    knock_pending: f32,
     sample_pos: f32,
     sample_step: f32,
     sample_gain: f32,
-    // damper thud
     release_env: f32,
     release_decay: f32,
     release_lp: f32,
     rng: Rng,
     cull_count: u32,
+    speed: f32,
 }
 
 impl PianoVoice {
     pub fn new(index: usize) -> Self {
         Self {
-            bank: Bank::new(),
+            bank: Bank::with_capacity(MAX_MODES),
             key: 0,
             strike: None,
-            release: false,
+            hammer: Hammer::default(),
+            gain: 0.0,
+            zones: [0.0; ZONES],
             strike_level: 0.0,
             measured: 0.0,
-            ramp_pos: 0,
-            ramp_len: 0,
-            pan: (0.707, 0.707),
+            damper: 0.0,
+            tension: 1.0,
+            ea_half: 0.0,
+            long_amount: 0.0,
+            long_hp: 0.0,
+            long_prev: 0.0,
+            long: [Resonator::default(); 3],
             knock_env: 0.0,
             knock_decay: 0.0,
             knock_lp: 0.0,
             knock_coef: 0.0,
+            knock_pending: 0.0,
             sample_pos: f32::MAX,
             sample_step: 1.0,
             sample_gain: 0.0,
@@ -390,266 +630,330 @@ impl PianoVoice {
             release_lp: 0.0,
             rng: Rng::new(index as u32 * 7 + 3),
             cull_count: 0,
+            speed: 0.0,
         }
     }
 
-    /// Strikes `key` at the start of the next render (for offline use; in the
-    /// plugin the voice manager starts notes).
+    /// Number of oscillators playing.
+    pub fn modes(&self) -> usize {
+        self.bank.len()
+    }
+
+    /// The key this voice last played.
+    pub fn key(&self) -> u8 {
+        self.key
+    }
+
+    /// Strikes `key` at the start of the next render (for offline use; in
+    /// the plugin the voice manager starts notes).
     pub fn strike_now(&mut self, key: u8, frequency: f32, velocity: f32) {
         self.strike = Some(Strike {
             key,
             frequency,
             velocity,
         });
-        self.release = false;
     }
 
-    /// Number of oscillators playing.
-    pub fn modes(&self) -> usize {
-        self.bank.len
+    /// Sets how firmly the damper rests on the strings, 0 (lifted) to 1
+    /// (down): released keys and half-pedalling.
+    pub fn set_damper(&mut self, ctx: &PlayContext<'_>, engage: f32) {
+        let m = ctx.model;
+        let key = self.key as f32;
+        let engage = if key >= m.undamped_from {
+            0.0
+        } else {
+            engage.clamp(0.0, 1.0)
+        };
+        if (engage - self.damper).abs() < 0.02 && !(engage == 0.0 && self.damper > 0.0) {
+            return;
+        }
+        let landing = engage >= 0.5 && self.damper < 0.5;
+        self.damper = engage;
+        let sigma = engage * LN_1000 / m.damper_t60(key);
+        // felt stops high partials faster than low ones
+        let per_rad = 1e-3 / TAU * 0.5;
+        self.bank.set_damping(0..usize::MAX, ctx.sample_rate, |w| {
+            sigma * (1.0 + w * per_rad)
+        });
+        if landing && !self.bank.is_empty() {
+            self.release_env = m.release_noise * ctx.mechanics * self.strike_level * 0.03;
+            self.release_decay = (-1.0 / (0.012 * ctx.sample_rate)).exp();
+        }
     }
 
-    /// Renders `strings_l.len()` samples (≤ [`MAX_CHUNK`]): the strings
-    /// panned into `strings_l`/`strings_r`, and everything that drives the
-    /// soundboard (strings and noises) into `board`.
+    /// Renders `zone_out[*].len()` samples (≤ [`MAX_CHUNK`]): what drives
+    /// each soundboard zone (scaled to the output), the bridge force without
+    /// any gain (`drive`, for the sympathetic strings), and recorded sound
+    /// that bypasses the board (`direct`).
     pub fn render(
         &mut self,
         ctx: &PlayContext<'_>,
-        strings_l: &mut [f32],
-        strings_r: &mut [f32],
-        board: &mut [f32],
+        zone_out: &mut [&mut [f32]; ZONES],
+        drive: &mut [f32],
+        direct: &mut [f32],
     ) {
         if let Some(strike) = self.strike.take() {
             self.start_note(ctx, strike);
         }
-        if std::mem::take(&mut self.release) {
-            self.damp(ctx);
-        }
-        let n = strings_l.len().min(MAX_CHUNK);
+        let n = drive.len().min(MAX_CHUNK);
         let mut mono = [0.0f32; MAX_CHUNK];
         let mono = &mut mono[..n];
-        if self.bank.len > 0 {
-            self.bank.render(mono);
-            // the hammer's contact softens the very start
-            if self.ramp_pos < self.ramp_len {
-                for m in mono.iter_mut() {
-                    if self.ramp_pos >= self.ramp_len {
-                        break;
-                    }
-                    let x = self.ramp_pos as f32 / self.ramp_len as f32;
-                    *m *= 0.5 - 0.5 * (PI * x).cos();
-                    self.ramp_pos += 1;
+        if self.hammer.active {
+            let dt = 1.0 / ctx.sample_rate as f64;
+            for m in mono.iter_mut() {
+                let (free, gain) = self.bank.contact_prediction();
+                let f = self.hammer.force(dt, free as f64, gain as f64);
+                let (out, _) = self.bank.step_driven(f as f32);
+                *m = out;
+                let h = &mut self.hammer;
+                h.elapsed += 1;
+                if f > 0.0 {
+                    h.touched = true;
+                    h.apart = 0;
+                } else if h.touched {
+                    h.apart += 1;
+                }
+                // done once it's been clear of the strings for 3 ms
+                if (h.touched && h.apart as f32 > 0.003 * ctx.sample_rate)
+                    || h.elapsed as f32 > 0.05 * ctx.sample_rate
+                {
+                    h.active = false;
+                    self.bank.fold();
+                    self.contact_over(ctx);
+                    break;
                 }
             }
-            let (gl, gr) = self.pan;
-            for i in 0..n {
-                strings_l[i] += mono[i] * gl;
-                strings_r[i] += mono[i] * gr;
-                board[i] += mono[i];
+            // whatever is left of the chunk, the plain way
+            let done = mono.iter().rposition(|&x| x != 0.0).map_or(0, |i| i + 1);
+            if !self.hammer.active && done < n {
+                self.bank.render(&mut mono[done..]);
+            }
+        } else if !self.bank.is_empty() {
+            self.bank.render(mono);
+        }
+
+        // longitudinal force from the strings' stretching
+        if self.long_amount > 0.0 {
+            let k = self.ea_half / (self.tension * self.tension);
+            for m in mono.iter_mut() {
+                let f = *m;
+                let fl = k * f * f;
+                // DC blocker
+                let hp = fl - self.long_prev + 0.995 * self.long_hp;
+                self.long_prev = fl;
+                self.long_hp = hp;
+                let res =
+                    self.long[0].tick(hp) + self.long[1].tick(hp) + 0.6 * self.long[2].tick(hp);
+                *m = f + self.long_amount * (0.35 * hp + res);
             }
         }
-        // knocks and thuds drive the soundboard only
-        if self.knock_env > 1e-7 {
-            for b in board[..n].iter_mut() {
+
+        for i in 0..n {
+            drive[i] += mono[i];
+        }
+        // knocks and thuds go to the board too
+        if self.knock_env > 1e-9 {
+            for m in mono.iter_mut() {
                 self.knock_lp += self.knock_coef * (self.rng.bipolar() - self.knock_lp);
-                *b += self.knock_lp * self.knock_env;
+                *m += self.knock_lp * self.knock_env;
                 self.knock_env *= self.knock_decay;
             }
         }
+        if self.release_env > 1e-9 {
+            for m in mono.iter_mut() {
+                self.release_lp += 0.08 * (self.rng.bipolar() - self.release_lp);
+                *m += self.release_lp * self.release_env;
+                self.release_env *= self.release_decay;
+            }
+        }
+        for (z, w) in zone_out.iter_mut().zip(self.zones) {
+            if w > 0.0 {
+                let g = w * self.gain;
+                for (o, m) in z[..n].iter_mut().zip(mono.iter()) {
+                    *o += m * g;
+                }
+            }
+        }
         if let (Some(knock), true) = (ctx.knock, self.sample_pos < f32::MAX) {
-            // recorded through the real soundboard already: straight to the
-            // output, centred, never through the modelled board
-            let g =
-                self.sample_gain * std::f32::consts::FRAC_1_SQRT_2 / ctx.model.direct_mix.max(0.05);
-            for i in 0..n {
+            let g = self.sample_gain;
+            for o in direct[..n].iter_mut() {
                 let at = self.sample_pos as usize;
                 if at.saturating_add(1) >= knock.len() {
                     self.sample_pos = f32::MAX;
                     break;
                 }
                 let t = self.sample_pos - at as f32;
-                let k = (knock[at] + (knock[at + 1] - knock[at]) * t) * g;
-                strings_l[i] += k;
-                strings_r[i] += k;
+                *o += (knock[at] + (knock[at + 1] - knock[at]) * t) * g;
                 self.sample_pos += self.sample_step;
             }
         }
-        if self.release_env > 1e-7 {
-            for b in board[..n].iter_mut() {
-                self.release_lp += 0.08 * (self.rng.bipolar() - self.release_lp);
-                *b += self.release_lp * self.release_env;
-                self.release_env *= self.release_decay;
-            }
-        }
         self.cull_count += n as u32;
-        if self.cull_count >= CULL_EVERY {
+        if self.cull_count >= CULL_EVERY && !self.hammer.active {
             self.cull_count = 0;
-            self.measured = self.bank.cull();
+            self.measured = self.bank.cull() * self.gain;
         }
     }
 
     fn start_note(&mut self, ctx: &PlayContext<'_>, strike: Strike) {
         let m = ctx.model;
         let sr = ctx.sample_rate;
-        if self.bank.len > 0 {
-            // the hammer lands on a string that's still moving: a re-struck
-            // key stops its old motion over a moment, a stolen voice faster
+        if !self.bank.is_empty() {
+            // a hammer landing on a moving string stops its old motion over
+            // a moment; a stolen voice faster
+            self.bank.fold();
             let t60 = if strike.key == self.key { 0.12 } else { 0.025 };
-            let extra = LN_1000 / (t60 * sr);
-            self.bank.damp(|_| extra);
-            if self.bank.len + MODES_PER_STRIKE > MAX_MODES {
+            self.bank.add_damping(sr, LN_1000 / t60);
+            if self.bank.len() + MODES_PER_STRIKE > self.bank.capacity() {
                 self.bank.clear();
             }
         }
         self.key = strike.key;
+        self.damper = 0.0;
         let key = strike.key as f32;
         let v = strike.velocity.clamp(0.0, 1.0).powf(ctx.touch);
 
-        // the note's personality: which strings are sharp, by how much
+        // the note's unison: which strings are sharp, by how much
         let mut rng = Rng::new(strike.key as u32 * 131);
         let strings = m.strings(key);
         let spread = m.unison_cents * ctx.unison;
-        let mut detune = [0.0f32; 3];
-        let mut weight = [1.0f32; 3];
+        let mut cents = [0.0f32; 3];
         match strings {
-            1 => detune[0] = 0.08 * (1.0 + rng.uniform()), // two polarisations
+            1 => {}
             2 => {
                 let d = spread * (0.6 + 0.8 * rng.uniform()) * 0.5;
-                detune[0] = -d;
-                detune[1] = d;
+                cents[0] = -d;
+                cents[1] = d;
             }
             _ => {
-                detune[0] = -spread * (0.4 + 0.6 * rng.uniform());
-                detune[1] = spread * 0.3 * rng.bipolar();
-                detune[2] = spread * (0.4 + 0.6 * rng.uniform());
+                cents[0] = -spread * (0.4 + 0.6 * rng.uniform());
+                cents[1] = spread * 0.3 * rng.bipolar();
+                cents[2] = spread * (0.4 + 0.6 * rng.uniform());
             }
         }
-        // one string carries most of the aftersound; the others, slightly
-        // off, add a gentle beat rather than deep swells
-        for (i, w) in weight[..strings].iter_mut().enumerate() {
-            *w = if i == 0 {
-                1.0
-            } else {
-                0.15 + 0.1 * rng.uniform()
-            };
+        // the soft pedal shifts the hammers so they miss one string
+        let mut struck = [true; 3];
+        if ctx.una_corda && strings > 1 {
+            struck[strings - 1] = false;
         }
-        let weight_norm = weight[..strings].iter().map(|w| w * w).sum::<f32>().sqrt();
-        let ratios = detune.map(|c| (c / 1200.0).exp2());
+        let n_struck = struck[..strings].iter().filter(|s| **s).count().max(1) as f64;
 
-        // the partials of an ideal stiff string, tuned so the first is in tune
-        let f1 = strike.frequency * ctx.tune * (m.stretch_cents(key) * ctx.stretch / 1200.0).exp2();
-        let top = (0.45 * sr).min(16_000.0);
-        let corner =
-            m.hammer_hz(key, v) * ctx.brightness.exp2() * if ctx.una_corda { 0.72 } else { 1.0 };
-        let strike_at = m.strike * (1.0 + 0.06 * rng.bipolar());
-        let sigma1 = LN_1000 / (m.sustain_t60(key) * ctx.sustain);
-        let after = m.aftersound;
+        let f1 = (strike.frequency
+            * ctx.tune
+            * (m.stretch_cents(key) * ctx.stretch / 1200.0).exp2()) as f64;
+        let spec = StringSpec::new(m, key as f64, f1);
+        let hardness =
+            if ctx.una_corda { 0.6 } else { 1.0 } * ctx.hardness as f64 * m.hammer_hardness as f64;
+        let hammer = HammerSpec::new(m, key as f64, hardness);
+        let speed = hammer_speed(m, v as f64, ctx.dynamics as f64);
+        self.speed = speed as f32;
+        let b = m.inharmonicity(key) as f64;
+        let norm = (1.0 + b).sqrt();
+        let top = (0.45 * sr as f64).min(18_000.0);
+        let sigma0 = LN_1000 as f64 / (m.sustain_t60(key) * ctx.sustain) as f64;
+        let couple = spec.impedance * 2.0 * f1 * (m.coupling * ctx.coupling) as f64;
+        let modal_mass = spec.modal_mass();
+        let pol = m.polarization as f64;
+        let mut d = [C64::default(); 3];
 
-        let Partials {
-            freq,
-            amp,
-            count,
-            energy,
-        } = partials(m, key, f1, corner, strike_at, top);
-        if count == 0 || energy <= 0.0 {
-            return;
-        }
-        let soft = if ctx.una_corda { 0.7 } else { 1.0 };
-        let level = NOTE_LEVEL
-            * 10f32.powf((m.level_db - m.dynamic_db * ctx.dynamics * (1.0 - v)) / 20.0)
-            * soft
-            * ctx.voicing[strike.key as usize & 127];
-        self.strike_level = level;
-        let scale = level / energy.sqrt();
-        let loudest = amp[..count].iter().fold(0.0f32, |a, &b| a.max(b));
-        let floor = loudest * 1e-4;
-        let w = TAU / sr;
-        // A struck string's partials all start in sine phase, but the bridge
-        // and board shift each one differently before it's heard; without
-        // that, low notes start with a click-like spike.
-        let mut phases = Rng::new(strike.key as u32 * 977 + 5);
-        for (n, (&f, &a)) in freq[..count].iter().zip(&amp[..count]).enumerate() {
-            let phase = if n == 0 { 0.0 } else { phases.uniform() * TAU };
-            if a < floor {
-                continue;
+        for n in 1..=MAX_PARTIALS {
+            let nf = n as f64;
+            let f = f1 * nf * (1.0 + b * nf * nf).sqrt() / norm;
+            if f >= top {
+                break;
             }
-            let a = a * scale;
+            let w = 2.0 * std::f64::consts::PI * f;
             let khz = f * 1e-3;
-            let sigma_after = sigma1 + m.hf_loss * khz * khz;
-            let sigma_prompt = sigma_after / m.prompt_ratio;
-            let mean = ratios[..strings].iter().sum::<f32>() / strings as f32;
-            self.bank.push(
-                a * (1.0 - after),
-                phase,
-                w * f * mean,
-                (-sigma_prompt / sr).exp(),
-            );
-            // The aftersound is the strings' motion *out of step* with each
-            // other (in step, they're the prompt sound): random phases
-            // between strings, levels adding as power, so the unisons beat
-            // gently rather than cancelling.
-            let decay = (-sigma_after / sr).exp();
-            for s in 0..strings {
+            let sigma = sigma0 + m.hf_loss as f64 * khz * khz;
+            for (s, dd) in d[..strings].iter_mut().enumerate() {
+                let ratio = (cents[s] as f64 / 1200.0).exp2();
+                *dd = C64::new(-sigma, w * ratio);
+            }
+            let y = ctx.board.admittance(key as f64, f).scale(couple);
+            let shape = (std::f64::consts::PI * nf * spec.strike).sin();
+            let bridge = spec.tension * nf * std::f64::consts::PI / spec.length
+                * if n % 2 == 1 { 1.0 } else { -1.0 }
+                * 10f64.powf(m.timbre_at(key, f as f32) as f64 / 20.0);
+            // a force F shared by the struck strings, for one sample
+            let unit = shape / (modal_mass * n_struck * w) / sr as f64;
+            let (modes, count) = coupled_modes(&d[..strings], y, &struck[..strings]);
+            for mode in &modes[..count] {
                 self.bank.push(
-                    a * after * weight[s] / weight_norm,
-                    phase + phases.uniform() * TAU,
-                    w * f * ratios[s],
-                    decay,
+                    mode.rate,
+                    sr,
+                    mode.bridge.scale(bridge),
+                    mode.hammer.scale(shape / n_struck),
+                    mode.excite.scale(unit),
                 );
             }
-            if strings == 1 {
-                // the string's second polarisation
+            // sideways motion: barely couples, rings long
+            if pol > 0.0 {
+                let mean = d[..strings].iter().map(|x| x.im).sum::<f64>() / strings as f64;
                 self.bank.push(
-                    a * after * 0.35,
-                    phase + phases.uniform() * TAU,
-                    w * f,
-                    decay,
+                    C64::new(-sigma - 0.08 * y.re, mean),
+                    sr,
+                    C64::new(0.3 * bridge, 0.0),
+                    C64::default(),
+                    C64::new(pol * unit * strings as f64, 0.0),
                 );
             }
         }
 
-        self.ramp_pos = 0;
-        self.ramp_len = (m.contact_s(key, v) * sr).max(1.0) as u32;
-        let x = ((key - 64.5) / 43.5 * m.key_spread * ctx.width).clamp(-1.0, 1.0);
-        let angle = (x + 1.0) * PI / 4.0;
-        self.pan = (angle.cos(), angle.sin());
-
-        let noise = ctx.mechanics * level * v.sqrt();
-        // a sharper knock for faster, harder blows
-        self.knock_env = m.knock * noise * KNOCK_LEVEL / NOTE_LEVEL;
-        self.knock_decay = (-1.0 / ((0.004 + 0.004 * (1.0 - v)) * sr)).exp();
-        let knock_hz = 900.0 + 2600.0 * v;
-        self.knock_coef = 1.0 - (-TAU * knock_hz / sr).exp();
-        if let Some(sample) = &m.knock_sample {
-            self.knock_env = 0.0;
-            self.sample_pos = 0.0;
-            // smaller hammers, higher knock
-            self.sample_step = ((key - sample.key) / 12.0 * 0.25).exp2();
-            self.sample_gain = noise * (v / 0.75).powf(0.5);
-        } else {
-            self.sample_pos = f32::MAX;
-        }
+        self.hammer = Hammer {
+            active: true,
+            y: self.hammer_start(),
+            v: speed,
+            mass: hammer.mass,
+            k: hammer.k,
+            p: hammer.p,
+            alpha: hammer.alpha,
+            dp_prev: 0.0,
+            touched: false,
+            apart: 0,
+            elapsed: 0,
+        };
+        self.gain =
+            ctx.voicing[strike.key as usize & 127] * ctx.level * 10f32.powf(m.level_db / 20.0);
+        self.zones = zone_weights(key);
+        self.tension = spec.tension as f32;
+        self.ea_half = (0.5 * spec.ea()) as f32;
+        self.long_amount = m.longitudinal * 0.15;
+        let fl = spec.longitudinal_hz() as f32;
+        self.long = [1.0f32, 2.0, 3.0].map(|k| {
+            let hz = (fl * k).min(0.45 * sr);
+            Resonator::new(hz, 0.12 / k, sr)
+        });
+        self.long_hp = 0.0;
+        self.long_prev = 0.0;
         self.release_env = 0.0;
-        self.measured = level;
+        self.sample_pos = f32::MAX;
+        self.knock_env = 0.0;
         self.cull_count = 0;
+        self.measured = 1.0;
     }
 
-    fn damp(&mut self, ctx: &PlayContext<'_>) {
+    /// Where the hammer starts: just short of the strings' current position.
+    fn hammer_start(&self) -> f64 {
+        -1e-7
+    }
+
+    /// The hammer has left: start the knocks, now that the note's level is known.
+    fn contact_over(&mut self, ctx: &PlayContext<'_>) {
         let m = ctx.model;
-        let key = self.key as f32;
-        if key >= m.undamped_from {
-            return; // the top of the piano has no dampers
-        }
         let sr = ctx.sample_rate;
-        let sigma = LN_1000 / m.damper_t60(key);
-        // felt stops high partials faster than low ones
-        let per_rad = sr / TAU * 1e-3 * 0.5;
-        self.bank.damp(|omega| sigma * (1.0 + omega * per_rad) / sr);
-        self.release_env = m.release_noise
-            * ctx.mechanics
-            * RELEASE_LEVEL
-            * (0.4 + 0.6 * (self.strike_level / NOTE_LEVEL).sqrt());
-        self.release_decay = (-1.0 / (0.012 * sr)).exp();
+        self.strike_level = self.bank.level();
+        let v = (self.speed / m.speed_max).clamp(0.0, 1.5);
+        self.knock_env = m.knock * ctx.mechanics * self.strike_level * 0.08 * v.sqrt();
+        self.knock_decay = (-1.0 / ((0.004 + 0.004 * (1.0 - v.min(1.0))) * sr)).exp();
+        let knock_hz = 900.0 + 2600.0 * v.min(1.0);
+        self.knock_coef = 1.0 - (-TAU * knock_hz / sr).exp();
+        if let Some(sample) = &m.knock_sample {
+            // recorded through the real board: it bypasses the modelled one
+            self.knock_env = 0.0;
+            self.sample_pos = 0.0;
+            self.sample_step = ((self.key as f32 - sample.key) / 12.0 * 0.25).exp2();
+            self.sample_gain = ctx.mechanics * self.strike_level * self.gain * v.sqrt();
+        }
+        self.knock_pending = 0.0;
     }
 }
 
@@ -660,29 +964,31 @@ impl Voice for PianoVoice {
             frequency: note.frequency(),
             velocity: note.velocity,
         });
-        self.release = false;
     }
 
     fn release(&mut self, _: &NoteState) {
-        self.release = true;
+        // dampers are set by the piano each block (pedals, half-pedalling)
     }
 
     fn is_active(&self) -> bool {
         self.strike.is_some()
-            || self.bank.len > 0
-            || self.knock_env > 1e-7
-            || self.release_env > 1e-7
+            || self.hammer.active
+            || !self.bank.is_empty()
+            || self.knock_env > 1e-9
+            || self.release_env > 1e-9
             || self.sample_pos < f32::MAX
     }
 
     fn reset(&mut self) {
         self.bank.clear();
         self.strike = None;
-        self.release = false;
+        self.hammer.active = false;
         self.knock_env = 0.0;
         self.release_env = 0.0;
         self.sample_pos = f32::MAX;
         self.measured = 0.0;
+        self.damper = 0.0;
+        self.long = [Resonator::default(); 3];
     }
 
     fn level(&self) -> f32 {
@@ -690,116 +996,114 @@ impl Voice for PianoVoice {
     }
 }
 
+/// Plays one note on the bare engine (no board, no noises): the bridge
+/// force, mono, at gain 1. For voicing and analysis.
+pub fn bridge_force(
+    model: &PianoModel,
+    board: &Board,
+    key: u8,
+    velocity: f32,
+    sample_rate: f32,
+    frames: usize,
+) -> Vec<f32> {
+    let voicing = [1.0f32; 128];
+    let ctx = PlayContext {
+        model,
+        board,
+        sample_rate,
+        knock: None,
+        hardness: 1.0,
+        dynamics: 1.0,
+        touch: 1.0,
+        sustain: 1.0,
+        unison: 1.0,
+        stretch: 1.0,
+        coupling: 1.0,
+        mechanics: 0.0,
+        una_corda: false,
+        tune: 1.0,
+        voicing: &voicing,
+        level: 1.0,
+    };
+    let mut v = PianoVoice::new(0);
+    v.strike_now(key, 440.0 * ((key as f32 - 69.0) / 12.0).exp2(), velocity);
+    let mut out = vec![0.0f32; frames];
+    let mut z = [[0.0f32; MAX_CHUNK]; ZONES];
+    let mut direct = [0.0f32; MAX_CHUNK];
+    for chunk in out.chunks_mut(MAX_CHUNK) {
+        let n = chunk.len();
+        let [a, b, c] = &mut z;
+        v.render(
+            &ctx,
+            &mut [&mut a[..n], &mut b[..n], &mut c[..n]],
+            chunk,
+            &mut direct[..n],
+        );
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::model;
 
-    fn ctx(m: &PianoModel) -> PlayContext<'_> {
-        PlayContext {
-            model: m,
-            sample_rate: 48_000.0,
-            knock: None,
-            brightness: 0.0,
-            dynamics: 1.0,
-            touch: 1.0,
-            sustain: 1.0,
-            unison: 1.0,
-            stretch: 1.0,
-            mechanics: 1.0,
-            width: 1.0,
-            una_corda: false,
-            tune: 1.0,
-            voicing: &[1.0; 128],
-        }
-    }
-
-    fn play(m: &PianoModel, key: u8, velocity: f32, frames: usize) -> Vec<f32> {
-        let c = ctx(m);
-        let mut v = PianoVoice::new(0);
-        v.strike = Some(Strike {
-            key,
-            frequency: 440.0 * ((key as f32 - 69.0) / 12.0).exp2(),
-            velocity,
-        });
-        // the strings alone (left), without the knock
-        let mut out = vec![0.0; frames];
-        let (mut r, mut board) = ([0.0; MAX_CHUNK], [0.0; MAX_CHUNK]);
-        for chunk in out.chunks_mut(MAX_CHUNK) {
-            let n = chunk.len();
-            v.render(&c, chunk, &mut r[..n], &mut board[..n]);
-        }
-        out
-    }
-
     fn rms(x: &[f32]) -> f32 {
-        (x.iter().map(|s| s * s).sum::<f32>() / x.len() as f32).sqrt()
+        (x.iter().map(|s| s * s).sum::<f32>() / x.len().max(1) as f32).sqrt()
     }
 
     #[test]
     fn bank_matches_a_decaying_sine() {
-        let mut b = Bank::new();
-        let (omega, decay) = (0.05f32, 0.9999f32);
-        b.push(0.5, 0.0, omega, decay);
+        let mut b = Bank::with_capacity(8);
+        let sr = 48_000.0;
+        let (sigma, w) = (2.0f64, 2.0 * std::f64::consts::PI * 400.0);
+        b.push(
+            C64::new(-sigma, w),
+            sr,
+            C64::new(1.0, 0.0),
+            C64::default(),
+            C64::default(),
+        );
+        // start it at amplitude 0.5 by hand
+        b.re[0][0] = 0.5;
+        b.fold();
         let mut out = [0.0; 64];
         b.render(&mut out);
         for (t, o) in out.iter().enumerate() {
-            let n = (t + 1) as f32;
-            let want = 0.5 * decay.powf(n) * (omega * n).sin();
-            assert!((o - want).abs() < 1e-5, "{t}: {o} vs {want}");
+            let n = (t + 1) as f64 / sr as f64;
+            let want = 0.5 * (-sigma * n).exp() * (w * n).sin();
+            assert!((*o as f64 - want).abs() < 1e-5, "{t}: {o} vs {want}");
         }
     }
 
     #[test]
-    fn notes_fall_quickly_then_ring_on() {
+    fn a_struck_note_is_loud_bright_and_decays() {
         let m = model::concert_grand();
-        let x = play(&m, 48, 0.8, 48_000 * 4);
-        let sr = 48_000;
-        let early = rms(&x[sr / 20..sr / 10]);
-        let mid = rms(&x[sr..sr + sr / 10]);
-        let late = rms(&x[3 * sr..3 * sr + sr / 10]);
+        let board = Board::new(&m);
+        let sr = 48_000.0;
+        let soft = bridge_force(&m, &board, 60, 0.3, sr, 48_000);
+        let hard = bridge_force(&m, &board, 60, 1.0, sr, 48_000);
+        assert!(hard.iter().all(|x| x.is_finite()));
         let db = |a: f32, b: f32| 20.0 * (a / b).log10();
-        // the prompt sound falls fast; the aftersound slowly (dB per second)
-        let (fast, slow) = (db(early, mid) / 0.925, db(mid, late) / 2.0);
-        assert!(fast > 1.5 * slow, "{fast} vs {slow} dB/s");
-        assert!(late > 0.0);
-    }
-
-    #[test]
-    fn harder_is_louder_and_brighter() {
-        let m = model::concert_grand();
-        let soft = play(&m, 60, 0.3, 9_600);
-        let hard = play(&m, 60, 1.0, 9_600);
-        assert!(rms(&hard) > 3.0 * rms(&soft));
-        // brightness: share of energy in the sample-to-sample difference
-        let hf = |x: &[f32]| rms(&x.windows(2).map(|w| w[1] - w[0]).collect::<Vec<_>>()) / rms(x);
         assert!(
-            hf(&hard) > 1.3 * hf(&soft),
-            "{} vs {}",
-            hf(&hard),
-            hf(&soft)
+            db(rms(&hard[..4800]), rms(&soft[..4800])) > 15.0,
+            "harder is louder"
         );
+        let hf = |x: &[f32]| rms(&x.windows(2).map(|w| w[1] - w[0]).collect::<Vec<_>>()) / rms(x);
+        assert!(hf(&hard[..4800]) > 1.3 * hf(&soft[..4800]), "and brighter");
+        assert!(rms(&hard[40_000..]) < 0.3 * rms(&hard[..4800]), "it decays");
     }
 
     #[test]
-    fn dampers_stop_notes_but_not_the_top_octave() {
+    fn every_key_is_stable() {
         let m = model::concert_grand();
-        let c = ctx(&m);
-        for (key, damped) in [(60u8, true), (100, false)] {
-            let mut v = PianoVoice::new(0);
-            v.strike = Some(Strike {
-                key,
-                frequency: 440.0 * ((key as f32 - 69.0) / 12.0).exp2(),
-                velocity: 0.8,
-            });
-            let mut buf = [0.0; MAX_CHUNK];
-            let (mut l, mut r) = ([0.0; MAX_CHUNK], [0.0; MAX_CHUNK]);
-            v.render(&c, &mut l, &mut r, &mut buf);
-            v.release = true;
-            for _ in 0..(48_000 / MAX_CHUNK) {
-                v.render(&c, &mut l, &mut r, &mut buf);
+        let board = Board::new(&m);
+        for key in (21..=108).step_by(5) {
+            for v in [0.05, 0.5, 1.0] {
+                let x = bridge_force(&m, &board, key, v, 48_000.0, 9_600);
+                let peak = x.iter().fold(0.0f32, |a, s| a.max(s.abs()));
+                assert!(peak.is_finite() && peak > 0.0, "key {key} v {v}: {peak}");
             }
-            assert_eq!(v.modes() == 0, damped, "key {key}: {} modes", v.modes());
         }
     }
 }

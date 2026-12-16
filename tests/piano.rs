@@ -214,17 +214,22 @@ fn the_analyser_finds_a_pianos_numbers_in_its_sound() {
         &[note_on(2_000, key, velocity)],
     );
     let mono = to_mono(&out);
-    // …and fit it starting from another grand
-    let base = model::vienna_grand();
+    // …and fit it starting from the same piano badly voiced: strings that
+    // ring too short, a board that pulls too hard, soft hammers, wrong
+    // stiffness (one note can't tell two different boards apart)
+    let mut base = model::concert_grand();
+    base.sustain *= 0.5;
+    base.coupling *= 1.6;
+    base.hammer_hardness *= 0.4;
+    for b in &mut base.inharmonicity {
+        *b += 0.3;
+    }
     let fit = analyse_note(&mono, SR as u32, None, velocity, &base).unwrap();
     let truth = model::concert_grand();
     println!("{}", ichos_piano::analysis::report(&fit, &base));
     assert_eq!(fit.key, key as f32, "pitch detection");
     let b_ratio = fit.b / truth.inharmonicity(key as f32);
     assert!((0.7..1.4).contains(&b_ratio), "B off by {b_ratio}");
-    // the raw measurement is what the ear hears; the fitted model's own
-    // number comes out of analysis by synthesis
-    let raw_sustain = fit.sustain_t60;
     assert!(
         (fit.strike - truth.strike).abs() < 0.02,
         "strike {} vs {}",
@@ -233,22 +238,26 @@ fn the_analyser_finds_a_pianos_numbers_in_its_sound() {
     );
     let fitted = fit_model(&base, "Fitted", std::slice::from_ref(&fit));
     fitted.validate().unwrap();
-    let t_ratio = fitted.sustain_t60(48.0) / truth.sustain_t60(48.0);
-    println!(
-        "measured T60 {raw_sustain:.1} s; fitted {:.1} s; truth {:.1} s",
-        fitted.sustain_t60(48.0),
-        truth.sustain_t60(48.0)
-    );
-    // one 7 s note pins the sustain down only roughly: unison beating
-    // blurs the decay…
-    assert!((0.5..2.0).contains(&t_ratio), "sustain off by {t_ratio}");
-    // …but the fitted piano decays the way the recording does
+    // the strings' own sustain and the board's pull trade off against each
+    // other, so check what's heard: …
+    // …the fitted piano decays the way the recording does
     let replay = ichos_piano::analysis::piano_note(&fitted, 48.0, velocity, 48_000, 7.0);
     let heard = analyse_note(&replay, 48_000, Some(48.0), velocity, &fitted).unwrap();
-    for i in 1..3 {
+    for i in 0..3 {
         let gap = (heard.shape.low_at[i] - fit.shape.low_at[i]).abs();
-        assert!(gap < 4.0, "level {} s in differs by {gap} dB", [1, 2, 4][i]);
+        assert!(
+            gap < 3.0,
+            "energy {} s in differs by {gap} dB",
+            [1, 2, 4][i]
+        );
     }
+    let bright = |h: f32, t: f32| (h / t).log2().abs();
+    assert!(
+        bright(fitted.hammer_hardness, truth.hammer_hardness) < 1.0,
+        "hammer hardness {} vs {}",
+        fitted.hammer_hardness,
+        truth.hammer_hardness
+    );
     // the fitted piano's strings are now much closer to the grand's
     let gap = |m: &model::PianoModel| {
         (m.inharmonicity(48.0) / truth.inharmonicity(48.0))

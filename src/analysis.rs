@@ -17,9 +17,10 @@
 //! note gives a piano with that note's character everywhere; notes across
 //! the range pin down how the piano changes from bass to treble.
 
-use crate::body::{band_power, body_ir, third_octaves};
-use crate::engine::{MAX_CHUNK, MAX_PARTIALS, PianoVoice, PlayContext};
+use crate::body::{Body, band_power, radiation_ir, third_octaves};
+use crate::engine::{MAX_CHUNK, MAX_PARTIALS, PianoVoice, PlayContext, ZONES};
 use crate::model::{KnockSample, LN_1000, PianoModel};
+use crate::physics::Board;
 use ichos::dsp::{Complex32, Fft};
 use std::f64::consts::TAU;
 use std::fmt::Write as _;
@@ -91,8 +92,8 @@ pub struct DecayShape {
     pub low_late_db_s: f32,
     /// How far the lowest three partials fall in their first second (dB).
     pub low_drop_db: f32,
-    /// The lowest three partials' level 1, 2 and 4 s in, below the start
-    /// (dB; NaN past the end of the recording or under its noise).
+    /// The lowest three partials' energy still to come 1, 2 and 4 s in,
+    /// against the whole note's (dB; NaN too near the end of the recording).
     pub low_at: [f32; 3],
 }
 
@@ -141,18 +142,25 @@ fn decay_shape(times: &[f32], power: &[f32], noise: f32, skip_s: f32) -> Option<
             let hi = (at + 3).min(db.len());
             db[lo..hi].iter().sum::<f32>() / (hi - lo) as f32 - top
         },
-        low_at: [1.0f32, 2.0, 4.0].map(|t| {
-            // average ±0.25 s: beating wobbles single moments
-            let pts: Vec<f32> = (start..=end)
-                .filter(|&i| (times[i] - times[start] - t).abs() <= 0.25)
-                .map(|i| db[i])
-                .collect();
-            if pts.is_empty() || times[end] - times[start] < t + 0.25 {
-                f32::NAN
-            } else {
-                pts.iter().sum::<f32>() / pts.len() as f32 - top
+        low_at: {
+            // the energy still to come from each moment on (Schroeder's
+            // backward integral): beating averages out of it
+            let mut edc = vec![0.0f64; end + 1 - start];
+            let mut acc = 0.0f64;
+            for i in (start..=end).rev() {
+                acc += power[i] as f64;
+                edc[i - start] = acc;
             }
-        }),
+            let first = edc[0].max(1e-30);
+            [1.0f32, 2.0, 4.0].map(|t| {
+                match (start..=end).find(|&i| times[i] - times[start] >= t) {
+                    Some(i) if times[end] - times[start] >= t + 0.5 => {
+                        (10.0 * (edc[i - start] / first).max(1e-30).log10()) as f32
+                    }
+                    _ => f32::NAN,
+                }
+            })
+        },
     })
 }
 
@@ -478,13 +486,15 @@ fn fit_decay(times: &[f32], amps: &[f32], floor: f32, skip_s: f32) -> (f32, Opti
 }
 
 /// The model's partial level shape (dB) with a given strike point and hammer.
-fn shape_db(base: &PianoModel, n: usize, f: f32, strike: f32, corner: f32, slope: f32) -> f32 {
+/// (A simple stand-in for the physics, good enough to find where the
+/// hammer strikes from the pattern of weak partials.)
+fn shape_db(n: usize, f: f32, strike: f32, corner: f32, slope: f32) -> f32 {
     let nf = n as f32;
     let position = (std::f32::consts::PI * nf * strike).sin().abs().max(0.03);
     let hammer = 1.0 / (1.0 + (f / corner).powf(2.0 * slope)).sqrt();
-    let r = f / base.radiation_hz;
+    let r = f / 90.0;
     let radiation = r * r / (1.0 + r * r * r * r).sqrt();
-    20.0 * (position / nf.powf(base.rolloff) * hammer * radiation)
+    20.0 * (position / nf.powf(0.75) * hammer * radiation)
         .max(1e-9)
         .log10()
 }
@@ -492,14 +502,11 @@ fn shape_db(base: &PianoModel, n: usize, f: f32, strike: f32, corner: f32, slope
 /// The soundboard's average colour (dB per band, from
 /// [`third_octaves`]), so the timbre correction doesn't apply it twice.
 fn board_colour(base: &PianoModel, sr: f32) -> Vec<f32> {
-    let [l, _] = body_ir(&base.body, sr);
+    let board = Board::modes_only(base);
+    let [l, _] = radiation_ir(base, &board, 1, sr);
     let power: Vec<f32> = band_power(&l, sr)
         .into_iter()
-        .map(|p| {
-            // what reaches the output: direct strings plus the board
-            let g = base.direct_mix * base.direct_mix + base.body_mix * base.body_mix * p;
-            10.0 * g.max(1e-12).log10()
-        })
+        .map(|p| 10.0 * p.max(1e-12).log10())
         .collect();
     let mean = power.iter().sum::<f32>() / power.len() as f32;
     power.into_iter().map(|p| p - mean).collect()
@@ -642,11 +649,9 @@ pub fn analyse_note(
         median(partials.iter().take(16).filter_map(f).collect())
     };
     let prompt_ratio = first(&|p| Some(p.sigma_after? / p.sigma_prompt?))
-        .unwrap_or(base.prompt_ratio)
+        .unwrap_or(0.15)
         .clamp(0.03, 0.6);
-    let aftersound = first(&|p| p.aftersound)
-        .unwrap_or(base.aftersound)
-        .clamp(0.03, 0.6);
+    let aftersound = first(&|p| p.aftersound).unwrap_or(0.2).clamp(0.03, 0.6);
     let unison_cents =
         first(&|p| Some(1200.0 * (1.0 + p.beat_hz? / p.freq).log2())).map(|c| c.clamp(0.05, 25.0));
 
@@ -673,7 +678,7 @@ pub fn analyse_note(
     let error = |strike: f32, corner: f32, slope: f32| {
         let diffs: Vec<f32> = usable
             .iter()
-            .map(|&(n, f, db)| db - shape_db(base, n, f, strike, corner, slope))
+            .map(|&(n, f, db)| db - shape_db(n, f, strike, corner, slope))
             .collect();
         let offset = diffs.iter().sum::<f32>() / diffs.len() as f32;
         let err = diffs.iter().map(|d| (d - offset).powi(2)).sum::<f32>();
@@ -686,12 +691,7 @@ pub fn analyse_note(
     } else {
         vec![base.strike]
     };
-    let mut best = (
-        f32::MAX,
-        base.strike,
-        base.hammer_hz(key, velocity),
-        base.hammer_slope,
-    );
+    let mut best = (f32::MAX, base.strike, 1500.0, 2.0);
     for &strike in &strikes {
         for c in 0..48 {
             let corner = 150.0 * (c as f32 / 6.0).exp2();
@@ -713,9 +713,7 @@ pub fn analyse_note(
             let near: Vec<f32> = usable
                 .iter()
                 .filter(|m| (m.1 / c).log2().abs() <= 1.0 / 3.0)
-                .map(|&(n, f, db)| {
-                    db - shape_db(base, n, f, strike, hammer_hz, hammer_slope) - offset
-                })
+                .map(|&(n, f, db)| db - shape_db(n, f, strike, hammer_hz, hammer_slope) - offset)
                 .collect();
             (!near.is_empty()).then(|| {
                 let mean = near.iter().sum::<f32>() / near.len() as f32;
@@ -850,9 +848,6 @@ pub fn fit_model(base: &PianoModel, name: &str, notes: &[NoteFit]) -> PianoModel
     if let Some(v) = med(&|n| Some(n.strike)) {
         m.strike = v;
     }
-    if let Some(v) = med(&|n| Some(n.hammer_slope)) {
-        m.hammer_slope = v;
-    }
     // octave stretch: how far each note sits from equal temperament, less
     // a common offset (the recording's concert pitch)
     if notes.len() >= 2 {
@@ -875,77 +870,6 @@ pub fn fit_model(base: &PianoModel, name: &str, notes: &[NoteFit]) -> PianoModel
             }
         }
     }
-    // the hammer shows only where there are enough partials to see it
-    let corners: Vec<f32> = notes
-        .iter()
-        .filter(|n| n.partials.len() >= 12)
-        .map(|n| n.hammer_hz / base.hammer_hz(n.key, n.velocity))
-        .collect();
-    if let Some(corner) = median(corners) {
-        m.hammer_soft_hz *= corner;
-        m.hammer_hard_hz *= corner;
-    }
-    // timbre: what the fitted hammer and strike point leave unexplained,
-    // per key (several dynamics of one key averaged), less the board's
-    // own colour
-    let sr = notes[0].sample_rate as f32;
-    let colour = board_colour(base, sr);
-    let mut keys: Vec<f32> = notes.iter().map(|n| n.key).collect();
-    keys.sort_by(f32::total_cmp);
-    keys.dedup();
-    let mut by_key = Vec::new();
-    for &key in &keys {
-        let mut bands: Vec<Vec<f32>> = vec![Vec::new(); third_octaves().len()];
-        for n in notes.iter().filter(|n| n.key == key) {
-            let corner = m.hammer_hz(key, n.velocity);
-            let levels: Vec<(f32, f32)> = n
-                .partials
-                .iter()
-                .map(|p| {
-                    let db =
-                        20.0 * p.amp.max(1e-12).log10() - crate::body::band_at(&colour, p.freq);
-                    (
-                        p.freq,
-                        db - shape_db(&m, p.n, p.freq, m.strike, corner, m.hammer_slope),
-                    )
-                })
-                .collect();
-            let loudest = n.partials.iter().fold(0.0f32, |a, p| a.max(p.amp));
-            let kept: Vec<(f32, f32)> = levels
-                .into_iter()
-                .zip(&n.partials)
-                .filter(|(_, p)| p.amp > loudest * 1e-3)
-                .map(|(l, _)| l)
-                .collect();
-            if kept.is_empty() {
-                continue;
-            }
-            let offset = kept.iter().map(|l| l.1).sum::<f32>() / kept.len() as f32;
-            for (b, c) in third_octaves().iter().enumerate() {
-                for &(f, d) in &kept {
-                    if (f / c).log2().abs() <= 1.0 / 6.0 {
-                        bands[b].push(d - offset);
-                    }
-                }
-            }
-        }
-        let curve: Vec<(f32, f32)> = third_octaves()
-            .iter()
-            .zip(&bands)
-            .filter(|(_, v)| !v.is_empty())
-            .map(|(&c, v)| {
-                (
-                    c,
-                    (v.iter().sum::<f32>() / v.len() as f32).clamp(-15.0, 15.0),
-                )
-            })
-            .collect();
-        if !curve.is_empty() {
-            by_key.push((key, curve));
-        }
-    }
-    m.timbre_by_key = by_key;
-    m.timbre.clear();
     // the knock of the note nearest middle C
     if let Some(n) = notes
         .iter()
@@ -963,7 +887,7 @@ pub fn fit_model(base: &PianoModel, name: &str, notes: &[NoteFit]) -> PianoModel
 }
 
 /// What the engine plays for `key` at `velocity` with model `m`: the
-/// strings alone, mono.
+/// bridge force alone, mono.
 pub fn engine_note(
     m: &PianoModel,
     key: f32,
@@ -971,39 +895,15 @@ pub fn engine_note(
     sample_rate: u32,
     seconds: f32,
 ) -> Vec<f32> {
-    let voicing = [1.0f32; 128];
-    let ctx = PlayContext {
-        model: m,
-        sample_rate: sample_rate as f32,
-        knock: None,
-        brightness: 0.0,
-        dynamics: 1.0,
-        touch: 1.0,
-        sustain: 1.0,
-        unison: 1.0,
-        stretch: 1.0,
-        mechanics: 0.0,
-        width: 0.0,
-        una_corda: false,
-        tune: 1.0,
-        voicing: &voicing,
-    };
-    let mut voice = PianoVoice::new(0);
-    let k = key.round().clamp(0.0, 127.0) as u8;
-    voice.strike_now(k, freq_of(key), velocity);
-    let frames = (seconds * sample_rate as f32) as usize;
-    let mut out = vec![0.0f32; frames];
-    let mut right = [0.0f32; MAX_CHUNK];
-    let mut board = [0.0f32; MAX_CHUNK];
-    for chunk in out.chunks_mut(MAX_CHUNK) {
-        let n = chunk.len();
-        right[..n].fill(0.0);
-        voice.render(&ctx, chunk, &mut right[..n], &mut board[..n]);
-        for (c, r) in chunk.iter_mut().zip(&right[..n]) {
-            *c += *r;
-        }
-    }
-    out
+    let board = Board::new(m);
+    crate::engine::bridge_force(
+        m,
+        &board,
+        key.round().clamp(0.0, 127.0) as u8,
+        velocity,
+        sample_rate as f32,
+        (seconds * sample_rate as f32) as usize,
+    )
 }
 
 /// What the whole piano plays for `key` at `velocity` with model `m`
@@ -1016,34 +916,83 @@ pub fn piano_note(
     sample_rate: u32,
     seconds: f32,
 ) -> Vec<f32> {
-    use ichos::prelude::*;
-    let mut piano = crate::IchosPiano::default();
-    let params = piano.params();
-    params.room.set_plain(0.0);
-    params.resonance.set_plain(0.0);
-    params.piano.set(crate::Piano::Custom);
-    match crate::LoadedPiano::new(m.clone(), sample_rate) {
-        Ok(loaded) => piano.set_custom(loaded),
-        Err(_) => return Vec::new(),
+    match Body::build(m, sample_rate as f32) {
+        Ok(mut body) => render_note(m, &mut body, key, velocity, sample_rate, seconds),
+        Err(_) => Vec::new(),
     }
-    let k = key.round().clamp(0.0, 127.0) as u8;
-    let events = [Event::new(
-        0,
-        EventKind::NoteOn {
-            channel: 0,
-            key: k,
-            velocity,
-            note_id: -1,
-        },
-    )];
-    let frames = (seconds * sample_rate as f32) as usize;
-    to_mono(&ichos::render(
-        &mut piano,
-        sample_rate as f64,
-        256,
-        frames,
-        &events,
-    ))
+}
+
+/// [`piano_note`] with a board already built (any board of the same piano:
+/// the level doesn't matter to the analysis).
+fn render_note(
+    m: &PianoModel,
+    body: &mut Body,
+    key: f32,
+    velocity: f32,
+    sample_rate: u32,
+    seconds: f32,
+) -> Vec<f32> {
+    body.reset();
+    let sr = sample_rate as f32;
+    let knock = m
+        .knock_sample
+        .as_ref()
+        .map(|k| ichos::io::resample(&k.samples, k.sample_rate, sample_rate));
+    let Body {
+        board,
+        voicing,
+        zones,
+    } = body;
+    let ctx = PlayContext {
+        model: m,
+        board,
+        sample_rate: sr,
+        knock: knock.as_deref(),
+        hardness: 1.0,
+        dynamics: 1.0,
+        touch: 1.0,
+        sustain: 1.0,
+        unison: 1.0,
+        stretch: 1.0,
+        coupling: 1.0,
+        mechanics: 1.0,
+        una_corda: false,
+        tune: 1.0,
+        voicing,
+        level: 1.0,
+    };
+    let mut voice = PianoVoice::new(0);
+    voice.strike_now(key.round().clamp(0.0, 127.0) as u8, freq_of(key), velocity);
+    let frames = (seconds * sr) as usize;
+    let mut out = vec![0.0f32; frames];
+    let mut start = 0;
+    while start < frames {
+        let n = (frames - start).min(MAX_CHUNK);
+        let mut z = [[0.0f32; MAX_CHUNK]; ZONES];
+        let mut drive = [0.0f32; MAX_CHUNK];
+        let mut direct = [0.0f32; MAX_CHUNK];
+        {
+            let [a, b, c] = &mut z;
+            voice.render(
+                &ctx,
+                &mut [&mut a[..n], &mut b[..n], &mut c[..n]],
+                &mut drive[..n],
+                &mut direct[..n],
+            );
+        }
+        for (conv, zone) in zones.iter_mut().zip(&z) {
+            let (mut l, mut r) = ([0.0f32; MAX_CHUNK], [0.0f32; MAX_CHUNK]);
+            conv.process(&zone[..n], &mut [&mut l[..n], &mut r[..n]]);
+            for i in 0..n {
+                out[start + i] += 0.5 * (l[i] + r[i]);
+            }
+        }
+        for i in 0..n {
+            out[start + i] += direct[i] * std::f32::consts::FRAC_1_SQRT_2;
+        }
+        start += n;
+    }
+    out
 }
 
 /// Analysis by synthesis for the sustain. What the analyser measures isn't
@@ -1054,19 +1003,35 @@ pub fn piano_note(
 /// tangled up with beating to pin down from a few notes; it keeps the base
 /// piano's, scaled by what was measured.)
 fn calibrate(m: &mut PianoModel, base: &PianoModel, notes: &[NoteFit]) {
-    for _ in 0..10 {
+    if notes.is_empty() {
+        return;
+    }
+    m.timbre.clear();
+    m.timbre_by_key.clear();
+    let sr = notes[0].sample_rate;
+    let Ok(mut body) = Body::build(m, sr as f32) else {
+        return;
+    };
+    // brightness: energy-weighted mean frequency of the partials at the start
+    let bright = |n: &NoteFit| {
+        let (mut fe, mut e) = (0.0f64, 0.0f64);
+        for p in &n.partials {
+            let a2 = (p.amp as f64).powi(2);
+            fe += p.freq as f64 * a2;
+            e += a2;
+        }
+        (fe / e.max(1e-30)) as f32 / n.f1.max(1.0)
+    };
+    let play = |m: &PianoModel, body: &mut Body, n: &NoteFit| {
+        let x = render_note(m, body, n.key, n.velocity, sr, n.seconds.clamp(1.5, 10.0));
+        analyse_note(&x, sr, Some(n.key), n.velocity, m).ok()
+    };
+    for _ in 0..14 {
         // per note: how much louder the recording is than the piano at 2 and
-        // 4 s (sustain), and at 1 s (the aftersound's level)
-        let (mut late, mut early) = (Vec::new(), Vec::new());
+        // 4 s (sustain), and how much brighter it starts (hammer hardness)
+        let (mut late, mut early, mut brighter) = (Vec::new(), Vec::new(), Vec::new());
         for n in notes {
-            let x = piano_note(
-                m,
-                n.key,
-                n.velocity,
-                n.sample_rate,
-                n.seconds.clamp(1.5, 10.0),
-            );
-            let Ok(e) = analyse_note(&x, n.sample_rate, Some(n.key), n.velocity, m) else {
+            let Some(e) = play(m, &mut body, n) else {
                 continue;
             };
             let (r, p) = (n.shape.low_at, e.shape.low_at);
@@ -1081,14 +1046,17 @@ fn calibrate(m: &mut PianoModel, base: &PianoModel, notes: &[NoteFit]) {
             if (r[0] - p[0]).is_finite() {
                 early.push(r[0] - p[0]);
             }
+            if n.partials.len() >= 6 && e.partials.len() >= 6 {
+                brighter.push(bright(n) / bright(&e));
+            }
         }
         // sustain by key: a level at middle C plus a slope each side, so the
         // treble and bass can decay faster or slower than the base piano's
         if !late.is_empty() {
-            // half steps: 10 dB short → sustain ×√2
+            // 10 dB short → sustain ×1.7
             let pts: Vec<(f32, f32)> = late
                 .iter()
-                .map(|&(k, d)| ((k - 60.0) / 12.0, 0.5 * (d / 10.0).clamp(-1.0, 1.0)))
+                .map(|&(k, d)| ((k - 60.0) / 12.0, 0.75 * (d / 10.0).clamp(-1.0, 1.0)))
                 .collect();
             let (a, bass, treble) = piecewise_fit(&pts);
             m.sustain = (m.sustain * a.exp2()).clamp(base.sustain / 4.0, base.sustain * 4.0);
@@ -1101,13 +1069,69 @@ fn calibrate(m: &mut PianoModel, base: &PianoModel, notes: &[NoteFit]) {
             }
         }
         if let Some(d) = median(early) {
-            // the recording's first second falls less far: more aftersound
-            let r = 10f32.powf(0.5 * d.clamp(-12.0, 12.0) / 20.0);
-            m.aftersound = (m.aftersound * r)
-                .clamp(base.aftersound / 2.5, base.aftersound * 2.5)
-                .clamp(0.03, 0.6);
+            // louder a second in than the piano: it loses less to the board
+            m.coupling = (m.coupling * (-0.5 * d.clamp(-10.0, 10.0) / 10.0).exp2())
+                .clamp(base.coupling / 6.0, (base.coupling * 4.0).min(4.0));
+        }
+        if let Some(r) = median(brighter) {
+            // brightness grows roughly as K^(1/3.5); half a step
+            m.hammer_hardness = (m.hammer_hardness * r.clamp(0.7, 1.4).powf(1.75))
+                .clamp(base.hammer_hardness / 40.0, base.hammer_hardness * 40.0);
         }
     }
+    // timbre: what's left between each recorded partial and the piano's,
+    // per key (dynamics of one key averaged), by third-octave band
+    let mut by_key: Vec<(f32, Vec<Vec<f32>>)> = Vec::new();
+    for n in notes {
+        let Some(e) = play(m, &mut body, n) else {
+            continue;
+        };
+        let diffs: Vec<(f32, f32)> = n
+            .partials
+            .iter()
+            .filter_map(|p| {
+                let q = e.partials.iter().find(|q| q.n == p.n)?;
+                Some((p.freq, 20.0 * (p.amp / q.amp.max(1e-12)).max(1e-12).log10()))
+            })
+            .collect();
+        if diffs.len() < 3 {
+            continue;
+        }
+        let mean = diffs.iter().map(|d| d.1).sum::<f32>() / diffs.len() as f32;
+        let slot = match by_key.iter_mut().position(|(k, _)| *k == n.key) {
+            Some(i) => i,
+            None => {
+                by_key.push((n.key, vec![Vec::new(); third_octaves().len()]));
+                by_key.len() - 1
+            }
+        };
+        for (b, c) in third_octaves().iter().enumerate() {
+            for &(f, d) in &diffs {
+                if (f / c).log2().abs() <= 1.0 / 6.0 {
+                    by_key[slot].1[b].push(d - mean);
+                }
+            }
+        }
+    }
+    by_key.sort_by(|a, b| a.0.total_cmp(&b.0));
+    m.timbre_by_key = by_key
+        .into_iter()
+        .map(|(k, bands)| {
+            let curve = third_octaves()
+                .iter()
+                .zip(&bands)
+                .filter(|(_, v)| !v.is_empty())
+                .map(|(&c, v)| {
+                    (
+                        c,
+                        (v.iter().sum::<f32>() / v.len() as f32).clamp(-15.0, 15.0),
+                    )
+                })
+                .collect();
+            (k, curve)
+        })
+        .filter(|(_, c): &(f32, Vec<(f32, f32)>)| !c.is_empty())
+        .collect();
 }
 
 /// Fits `y = a + bass·min(x, 0) + treble·max(x, 0)` to `(x, y)` by least
@@ -1205,18 +1229,17 @@ pub fn model_report(fitted: &PianoModel, base: &PianoModel) -> String {
     for (key, name) in [(36.0, "C2"), (60.0, "C4"), (84.0, "C6")] {
         let _ = writeln!(
             s,
-            "  {name}: B {:.2e} (base {:.2e}), sustain {:.1} s (base {:.1} s), hammer {:.0} Hz (base {:.0} Hz)",
+            "  {name}: B {:.2e} (base {:.2e}), string sustain {:.1} s (base {:.1} s)",
             fitted.inharmonicity(key),
             base.inharmonicity(key),
             fitted.sustain_t60(key),
             base.sustain_t60(key),
-            fitted.hammer_hz(key, 0.7),
-            base.hammer_hz(key, 0.7),
         );
     }
     let _ = writeln!(
         s,
-        "  strike point 1/{:.1}, timbre measured at {} keys, {}",
+        "  hammers {:.2}× as hard, strike point 1/{:.1}, timbre measured at {} keys, {}",
+        fitted.hammer_hardness / base.hammer_hardness,
         1.0 / fitted.strike,
         fitted.timbre_by_key.len(),
         if fitted.knock_sample.is_some() {
