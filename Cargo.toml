@@ -1,0 +1,43 @@
+[package]
+name = "ichos-piano"
+description = "A modelled acoustic piano: six pianos, plus pianos fitted to your own recordings"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+rust-version = "1.85"
+authors = ["CJ"]
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+ichos = { path = "../Ichos/crates/ichos", features = ["clap", "vst3", "lv2"] }
+
+[lints.rust]
+unsafe_code = "deny"
+missing_debug_implementations = "warn"
+
+[lints.clippy]
+dbg_macro = "warn"
+todo = "warn"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+
+# The modal string bank is the hot loop; keep it fast in debug builds too.
+[profile.dev.package.ichos-piano]
+opt-level = 2
+
+# DSP dependencies too slow to test unoptimised
+[profile.dev.package."*"]
+opt-level = 2
+
+[package.metadata.ichos]
+name = "Ichos Piano"
+id = "dev.ichos.piano"
+vendor = "Ichos"
+au-type = "aumu"
+au-subtype = "Pian"
+au-manufacturer = "Ichs"
