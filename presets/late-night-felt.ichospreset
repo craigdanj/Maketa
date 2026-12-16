@@ -9,3 +9,4 @@ mechanics = 1.4
 room = 0.1
 room_size = 0.9
 touch = 1.2
+mic = 0

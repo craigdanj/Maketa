@@ -8,3 +8,4 @@ piano = 2
 room = 0.25
 room_size = 1.9
 resonance = 1.3
+mic = 2

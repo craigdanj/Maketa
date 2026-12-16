@@ -10,3 +10,4 @@ touch = 0.8
 room = 0.18
 room_size = 1.4
 width = 1.2
+mic = 0

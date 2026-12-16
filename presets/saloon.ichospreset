@@ -7,3 +7,4 @@ ichos-state 1
 piano = 5
 room = 0.15
 room_size = 0.9
+mic = 1

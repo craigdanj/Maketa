@@ -10,7 +10,8 @@
 //!   loud bass notes.
 //! - **Soundboard** ([`physics`], [`body`]): hundreds of board modes set how
 //!   each partial loses energy at the bridge and how the sound radiates to a
-//!   spaced pair of microphones over the lid.
+//!   spaced pair of microphones over the lid; [`mics`] then places them:
+//!   close inside the lid, at the player, out front, or far in a hall.
 //! - **Dampers and pedals**: dampers settle on the strings as keys are
 //!   released, partly when half-pedalling; with them lifted every other
 //!   string rings in sympathy through the bridge (keys held down silently
@@ -23,6 +24,7 @@
 pub mod analysis;
 pub mod body;
 pub mod engine;
+pub mod mics;
 pub mod model;
 pub mod physics;
 
@@ -39,6 +41,7 @@ use ichos::{
     EventReceiver, EventSender, LoadReceiver, LoadStatus, Loader, PluginState, Preset,
     PresetLibrary, event_queue, loader,
 };
+use mics::{Mic, Mics};
 use model::PianoModel;
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -110,6 +113,7 @@ pub struct PianoParams {
     /// String–soundboard coupling.
     pub soundboard: FloatParam,
     pub mechanics: FloatParam,
+    pub mic: EnumParam<Mic>,
     pub width: FloatParam,
     pub room: FloatParam,
     pub room_size: FloatParam,
@@ -191,6 +195,7 @@ impl Default for PianoParams {
             )
             .with_decimals(2),
             mechanics: amount("mechanics", "Mechanical Noise", 1.0, 3.0),
+            mic: EnumParam::new("mic", "Microphones", Mic::Player),
             width: amount("width", "Stereo Width", 1.0, 1.5),
             room: amount("room", "Room", 0.15, 1.0),
             room_size: FloatParam::new(
@@ -343,6 +348,7 @@ pub struct IchosPiano {
     shared: Arc<Shared>,
     receiver: LoadReceiver<LoadedPiano>,
     sympathetic: Sympathetic,
+    mics: Mics,
     reverb: Reverb,
     gain: Smoother,
     current: usize,
@@ -395,6 +401,7 @@ impl Default for IchosPiano {
             }),
             receiver,
             sympathetic: Sympathetic::default(),
+            mics: Mics::default(),
             reverb: Reverb::default(),
             gain: Smoother::new(20.0),
             current: usize::MAX,
@@ -488,6 +495,7 @@ impl Plugin for IchosPiano {
             .collect();
         self.reverb.prepare(config.sample_rate, 2);
         self.sympathetic.prepare(config.sample_rate);
+        self.mics.prepare(config.sample_rate);
         let n = config.max_block_frames.max(1);
         for buf in self.zones.iter_mut().chain([
             &mut self.drive,
@@ -515,6 +523,7 @@ impl Plugin for IchosPiano {
     fn reset(&mut self) {
         self.voices.reset();
         self.sympathetic.reset();
+        self.mics.reset();
         self.reverb.reset();
         for b in &mut self.bodies {
             b.reset();
@@ -630,12 +639,14 @@ impl Plugin for IchosPiano {
             self.gain.reset(target);
         }
         self.gain.set_target(target);
-        let room = p.room.value();
+        // the further the microphones, the more of the room they hear
+        let mic = p.mic.value();
+        let room = (p.room.value() * mic.room()).min(1.0);
         let _ = self.reverb.set(
             p.room_size.value().clamp(0.1, 15.0),
             room * 0.5,
             7000.0,
-            14.0,
+            mic.predelay_ms(),
             0.75,
             0.25,
         );
@@ -729,14 +740,12 @@ impl Plugin for IchosPiano {
         }
         // recorded knock (already through the real board), centred
         let dg = std::f32::consts::FRAC_1_SQRT_2;
-        let width = p.width.value();
         for i in 0..frames {
             let g = self.gain.next_sample();
-            let (l, r) = (ol[i] + direct[i] * dg, or[i] + direct[i] * dg);
-            let (mid, side) = (0.5 * (l + r), 0.5 * (l - r) * width);
-            ol[i] = g * (mid + side);
-            or[i] = g * (mid - side);
+            ol[i] = g * (ol[i] + direct[i] * dg);
+            or[i] = g * (or[i] + direct[i] * dg);
         }
+        self.mics.process(mic, p.width.value(), ol, or);
         if room > 0.0 {
             self.reverb.process(&mut [&mut *ol, &mut *or]);
         }
@@ -817,6 +826,7 @@ impl Plugin for IchosPiano {
                 ui.separator();
                 ui.vertical(|ui| {
                     ui.strong("Body & room");
+                    param_choice(ui, &v.params.mic);
                     param_slider(ui, &v.params.soundboard);
                     param_slider(ui, &v.params.width);
                     param_slider(ui, &v.params.room);
