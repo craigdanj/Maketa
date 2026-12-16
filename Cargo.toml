@@ -16,6 +16,10 @@ crate-type = ["cdylib", "rlib"]
 name = "ichos-piano"
 path = "src/main.rs"
 
+[[bin]]
+name = "piano-analyze"
+path = "src/bin/piano-analyze.rs"
+
 [dependencies]
 ichos = { path = "../Ichos/crates/ichos", features = ["clap", "vst3", "lv2"] }
 
