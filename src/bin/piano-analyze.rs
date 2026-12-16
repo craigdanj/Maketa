@@ -115,11 +115,13 @@ fn main() {
                 println!("{file}: {}", report(&fit, &base));
                 fits.push(fit);
             }
-            Err(e) => {
-                eprintln!("{file}: {e}");
-                exit(1);
-            }
+            // one unusable note shouldn't sink the rest
+            Err(e) => eprintln!("{file}: skipped: {e}"),
         }
+    }
+    if fits.is_empty() {
+        eprintln!("no note could be used");
+        exit(1);
     }
     let name = name.unwrap_or_else(|| {
         out.file_stem().map_or("My Piano".into(), |s| {

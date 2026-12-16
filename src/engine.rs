@@ -14,7 +14,7 @@ use ichos::voices::{NoteState, Voice};
 use std::f32::consts::{PI, TAU};
 
 /// Most partials per string.
-pub const MAX_PARTIALS: usize = 80;
+pub const MAX_PARTIALS: usize = 120;
 /// Modes one strike adds: a prompt mode, then an aftersound mode per string.
 pub const MODES_PER_STRIKE: usize = MAX_PARTIALS * 4;
 const LANES: usize = 8;
@@ -247,7 +247,7 @@ pub fn partials(
         let hammer = 1.0 / (1.0 + (f / corner).powf(slope)).sqrt();
         let r = f / m.radiation_hz;
         let radiation = r * r / (1.0 + r * r * r * r).sqrt();
-        let timbre = 10f32.powf(m.timbre_db(f) / 20.0);
+        let timbre = 10f32.powf(m.timbre_at(key, f) / 20.0);
         let a = position / nf.powf(m.rolloff) * hammer * radiation * timbre;
         p.freq[p.count] = f;
         p.amp[p.count] = a;
@@ -524,8 +524,14 @@ impl PianoVoice {
                 detune[2] = spread * (0.4 + 0.6 * rng.uniform());
             }
         }
-        for w in &mut weight[..strings] {
-            *w = 0.7 + 0.3 * rng.uniform();
+        // one string carries most of the aftersound; the others, slightly
+        // off, add a gentle beat rather than deep swells
+        for (i, w) in weight[..strings].iter_mut().enumerate() {
+            *w = if i == 0 {
+                1.0
+            } else {
+                0.15 + 0.1 * rng.uniform()
+            };
         }
         let weight_norm = weight[..strings].iter().map(|w| w * w).sum::<f32>().sqrt();
         let ratios = detune.map(|c| (c / 1200.0).exp2());

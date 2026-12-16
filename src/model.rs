@@ -114,6 +114,9 @@ pub struct PianoModel {
     // ---- from a recording (piano-analyze) ----
     /// Timbre correction (Hz, dB), linear in log-frequency between points.
     pub timbre: Vec<(f32, f32)>,
+    /// Timbre corrections measured at particular keys: (key, curve). Keys
+    /// between them blend the nearest two; this overrides `timbre`.
+    pub timbre_by_key: Vec<(f32, Vec<(f32, f32)>)>,
     /// The recorded knock (hammer, action and case, without the strings), at
     /// its own sample rate, played at the start of each note.
     pub knock_sample: Option<Arc<KnockSample>>,
@@ -129,6 +132,44 @@ pub struct KnockSample {
 
 fn lerp(a: f32, b: f32, t: f32) -> f32 {
     a + (b - a) * t
+}
+
+/// A (Hz, dB) curve at `hz`, linear in log-frequency between points.
+fn curve_db(t: &[(f32, f32)], hz: f32) -> f32 {
+    match t.len() {
+        0 => 0.0,
+        1 => t[0].1,
+        _ => {
+            if hz <= t[0].0 {
+                return t[0].1;
+            }
+            for w in t.windows(2) {
+                let ((f0, d0), (f1, d1)) = (w[0], w[1]);
+                if hz <= f1 {
+                    let x = (hz / f0).ln() / (f1 / f0).ln();
+                    return lerp(d0, d1, x.clamp(0.0, 1.0));
+                }
+            }
+            t[t.len() - 1].1
+        }
+    }
+}
+
+fn curve_text(curve: &[(f32, f32)]) -> String {
+    curve
+        .iter()
+        .map(|(hz, db)| format!("{hz:.1}:{db:.2}"))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn parse_curve(text: &str) -> Option<Vec<(f32, f32)>> {
+    text.split_whitespace()
+        .map(|pair| {
+            let (hz, db) = pair.split_once(':')?;
+            Some((hz.parse().ok()?, db.parse().ok()?))
+        })
+        .collect()
 }
 
 impl PianoModel {
@@ -205,26 +246,27 @@ impl PianoModel {
         self.contact_ms * 1e-3 * (1.6 - 0.9 * v) * key_scale
     }
 
-    /// The timbre correction at `hz` (dB).
+    /// The timbre correction at `hz` (dB), ignoring the key.
     pub fn timbre_db(&self, hz: f32) -> f32 {
-        let t = &self.timbre;
-        match t.len() {
-            0 => 0.0,
-            1 => t[0].1,
-            _ => {
-                if hz <= t[0].0 {
-                    return t[0].1;
-                }
-                for w in t.windows(2) {
-                    let ((f0, d0), (f1, d1)) = (w[0], w[1]);
-                    if hz <= f1 {
-                        let x = (hz / f0).ln() / (f1 / f0).ln();
-                        return lerp(d0, d1, x.clamp(0.0, 1.0));
-                    }
-                }
-                t[t.len() - 1].1
+        curve_db(&self.timbre, hz)
+    }
+
+    /// The timbre correction for `key` at `hz` (dB).
+    pub fn timbre_at(&self, key: f32, hz: f32) -> f32 {
+        let t = &self.timbre_by_key;
+        if t.is_empty() {
+            return self.timbre_db(hz);
+        }
+        if key <= t[0].0 {
+            return curve_db(&t[0].1, hz);
+        }
+        for w in t.windows(2) {
+            if key <= w[1].0 {
+                let x = (key - w[0].0) / (w[1].0 - w[0].0).max(1e-3);
+                return lerp(curve_db(&w[0].1, hz), curve_db(&w[1].1, hz), x);
             }
         }
+        curve_db(&t[t.len() - 1].1, hz)
     }
 }
 
@@ -277,6 +319,7 @@ pub fn concert_grand() -> PianoModel {
             width: 0.75,
         },
         timbre: Vec::new(),
+        timbre_by_key: Vec::new(),
         knock_sample: None,
     }
 }
@@ -542,11 +585,10 @@ impl PianoModel {
             let _ = writeln!(out, "{name} = {}", *value);
         }
         if !self.timbre.is_empty() {
-            out.push_str("timbre =");
-            for (hz, db) in &self.timbre {
-                let _ = write!(out, " {hz:.1}:{db:.2}");
-            }
-            out.push('\n');
+            let _ = writeln!(out, "timbre = {}", curve_text(&self.timbre));
+        }
+        for (key, curve) in &self.timbre_by_key {
+            let _ = writeln!(out, "timbre_at = {key} | {}", curve_text(curve));
         }
         if let Some(k) = &self.knock_sample {
             let _ = writeln!(out, "knock_rate = {}", k.sample_rate);
@@ -582,15 +624,13 @@ impl PianoModel {
             let bad = |what: &str| format!("line {}: bad {what}", number + 2);
             match key {
                 "name" => model.name = value.to_string(),
-                "timbre" => {
-                    model.timbre = value
-                        .split_whitespace()
-                        .map(|pair| {
-                            let (hz, db) = pair.split_once(':')?;
-                            Some((hz.parse().ok()?, db.parse().ok()?))
-                        })
-                        .collect::<Option<Vec<(f32, f32)>>>()
-                        .ok_or_else(|| bad("timbre"))?;
+                "timbre" => model.timbre = parse_curve(value).ok_or_else(|| bad("timbre"))?,
+                "timbre_at" => {
+                    let (k, curve) = value.split_once('|').ok_or_else(|| bad("timbre_at"))?;
+                    let k: f32 = k.trim().parse().map_err(|_| bad("timbre_at"))?;
+                    let curve = parse_curve(curve).ok_or_else(|| bad("timbre_at"))?;
+                    model.timbre_by_key.push((k, curve));
+                    model.timbre_by_key.sort_by(|a, b| a.0.total_cmp(&b.0));
                 }
                 "knock_rate" => knock_rate = value.parse().map_err(|_| bad("knock_rate"))?,
                 "knock_key" => knock_key = value.parse().map_err(|_| bad("knock_key"))?,
@@ -672,6 +712,7 @@ mod tests {
     fn files_round_trip() {
         let mut m = vienna_grand();
         m.timbre = vec![(100.0, 1.5), (1000.0, -2.25)];
+        m.timbre_by_key = vec![(36.0, vec![(100.0, 3.0)]), (84.0, vec![(100.0, -3.0)])];
         m.knock_sample = Some(Arc::new(KnockSample {
             sample_rate: 44_100,
             key: 60.0,
@@ -711,5 +752,8 @@ mod tests {
         assert!((m.timbre_db(200.0) - 3.0).abs() < 1e-4);
         assert_eq!(m.timbre_db(50.0), 0.0);
         assert_eq!(m.timbre_db(1000.0), 6.0);
+        m.timbre_by_key = vec![(36.0, vec![(100.0, 4.0)]), (60.0, vec![(100.0, 0.0)])];
+        assert!((m.timbre_at(48.0, 100.0) - 2.0).abs() < 1e-4);
+        assert_eq!(m.timbre_at(20.0, 100.0), 4.0);
     }
 }

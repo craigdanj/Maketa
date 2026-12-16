@@ -91,9 +91,13 @@ pub struct DecayShape {
     pub low_late_db_s: f32,
     /// How far the lowest three partials fall in their first second (dB).
     pub low_drop_db: f32,
+    /// The lowest three partials' level 1, 2 and 4 s in, below the start
+    /// (dB; NaN past the end of the recording or under its noise).
+    pub low_at: [f32; 3],
 }
 
-fn decay_shape(times: &[f32], power: &[f32], skip_s: f32) -> Option<DecayShape> {
+/// `noise` is the noise floor in the same units as `power`.
+fn decay_shape(times: &[f32], power: &[f32], noise: f32, skip_s: f32) -> Option<DecayShape> {
     if power.is_empty() {
         return None;
     }
@@ -102,9 +106,10 @@ fn decay_shape(times: &[f32], power: &[f32], skip_s: f32) -> Option<DecayShape> 
     let top = db[start..(start + 3).min(db.len())]
         .iter()
         .fold(f32::MIN, |a, &b| a.max(b));
-    // stop at 50 dB down, or the end of the recording
+    // stop at 50 dB down, near the noise floor, or the end of the recording
+    let floor_db = 10.0 * noise.max(1e-14).log10() + 8.0;
     let end = (start..db.len())
-        .find(|&i| db[i] < top - 50.0)
+        .find(|&i| db[i] < (top - 50.0).max(floor_db))
         .unwrap_or(db.len() - 1);
     if times[end] - times[start] < 0.8 {
         return None;
@@ -136,6 +141,18 @@ fn decay_shape(times: &[f32], power: &[f32], skip_s: f32) -> Option<DecayShape> 
             let hi = (at + 3).min(db.len());
             db[lo..hi].iter().sum::<f32>() / (hi - lo) as f32 - top
         },
+        low_at: [1.0f32, 2.0, 4.0].map(|t| {
+            // average ±0.25 s: beating wobbles single moments
+            let pts: Vec<f32> = (start..=end)
+                .filter(|&i| (times[i] - times[start] - t).abs() <= 0.25)
+                .map(|i| db[i])
+                .collect();
+            if pts.is_empty() || times[end] - times[start] < t + 0.25 {
+                f32::NAN
+            } else {
+                pts.iter().sum::<f32>() / pts.len() as f32 - top
+            }
+        }),
     })
 }
 
@@ -488,6 +505,24 @@ fn board_colour(base: &PianoModel, sr: f32) -> Vec<f32> {
     power.into_iter().map(|p| p - mean).collect()
 }
 
+/// Where the note starts: the first 5 ms stretch at a quarter of the
+/// loudest, then back to where the rise began. (A fixed threshold on single
+/// samples trips on background noise before quiet notes.)
+fn onset(samples: &[f32], sr: f32) -> usize {
+    let win = ((0.005 * sr) as usize).max(1);
+    let rms: Vec<f32> = samples
+        .chunks(win)
+        .map(|c| (c.iter().map(|s| s * s).sum::<f32>() / c.len() as f32).sqrt())
+        .collect();
+    let top = rms.iter().fold(0.0f32, |a, &b| a.max(b));
+    let mut i = rms.iter().position(|&r| r >= 0.25 * top).unwrap_or(0);
+    let limit = i.saturating_sub(8);
+    while i > limit && rms[i - 1] < rms[i] && rms[i - 1] > 0.03 * top {
+        i -= 1;
+    }
+    (i * win).saturating_sub((0.002 * sr) as usize)
+}
+
 /// Measures one recorded note. `key` if you know it (else it's detected),
 /// `velocity` (0..1) how hard it was played.
 pub fn analyse_note(
@@ -502,11 +537,7 @@ pub fn analyse_note(
     if peak < 1e-4 {
         return Err("the recording is silent".into());
     }
-    let onset = samples
-        .iter()
-        .position(|s| s.abs() > 0.05 * peak)
-        .unwrap_or(0)
-        .saturating_sub((0.002 * sr) as usize);
+    let onset = onset(samples, sr);
     let x = &samples[onset..];
     if (x.len() as f32) < 1.0 * sr {
         return Err("the note must ring for at least a second".into());
@@ -530,6 +561,8 @@ pub fn analyse_note(
     let mut shape_times: Vec<f32> = Vec::new();
     let mut shape_count = 0;
     let mut low: Vec<f32> = Vec::new();
+    // and their noise floors, on the same scale
+    let (mut shape_noise, mut low_noise) = (0.0f32, 0.0f32);
     for &(n, f, _) in &found {
         let (times, amps) = envelope(x, sr, f, smooth);
         if amps.is_empty() {
@@ -549,11 +582,13 @@ pub fn analyse_note(
             for (s, a) in shape.iter_mut().zip(&amps) {
                 *s += (a / amp).powi(2);
             }
+            shape_noise += (floor / amp).powi(2);
             if shape_count < 3 {
                 low.resize(amps.len(), 0.0);
                 for (s, a) in low.iter_mut().zip(&amps) {
                     *s += (a / amp).powi(2);
                 }
+                low_noise += (floor / amp).powi(2);
             }
             shape_count += 1;
         }
@@ -574,12 +609,13 @@ pub fn analyse_note(
     if partials.is_empty() {
         return Err("no partial could be followed".into());
     }
-    let mut envelope_shape = decay_shape(&shape_times, &shape, smooth)
+    let mut envelope_shape = decay_shape(&shape_times, &shape, shape_noise, smooth)
         .ok_or("the note is too short to measure how it decays")?;
     // the lowest partials alone say most about the strings' own sustain
-    if let Some(low) = decay_shape(&shape_times, &low, smooth) {
+    if let Some(low) = decay_shape(&shape_times, &low, low_noise, smooth) {
         envelope_shape.low_late_db_s = low.late_db_s;
         envelope_shape.low_drop_db = low.low_drop_db;
+        envelope_shape.low_at = low.low_at;
     }
 
     // ---- decay model: σ(f) = σ₁ + hf·(f/1 kHz)²
@@ -795,23 +831,15 @@ pub fn fit_model(base: &PianoModel, name: &str, notes: &[NoteFit]) -> PianoModel
         }
         m.inharmonicity[a] += sum / wsum;
     }
-    let geo = |v: Vec<f32>| {
-        let n = v.len() as f32;
-        (v.iter().map(|x| x.max(1e-9).ln()).sum::<f32>() / n).exp()
-    };
-    m.sustain *= geo(notes
-        .iter()
-        .map(|n| n.sustain_t60 / base.sustain_t60(n.key))
-        .collect());
+    // the sustain starts from the base piano's: a raw decay reading off a
+    // beating note is too rough to start from (calibrate sets it)
     let med = |f: &dyn Fn(&NoteFit) -> Option<f32>| median(notes.iter().filter_map(f).collect());
     let within = |v: f32, base: f32, by: f32| v.clamp(base / by, base * by);
-    m.sustain = within(m.sustain, base.sustain, 4.0);
     if let Some(v) = med(&|n| Some(n.hf_loss)) {
-        m.hf_loss = within(v.max(0.01), base.hf_loss.max(0.05), 2.0);
+        // real pianos vary a lot here: let the measurement through
+        m.hf_loss = v.clamp(base.hf_loss / 8.0, base.hf_loss * 3.0);
     }
-    if let Some(v) = med(&|n| Some(n.aftersound)) {
-        m.aftersound = within(v, base.aftersound, 1.6);
-    }
+
     // beat rates read off a few seconds are too rough to trust over the
     // base piano's unison tuning unless they agree across notes
     if notes.len() >= 3 {
@@ -825,26 +853,99 @@ pub fn fit_model(base: &PianoModel, name: &str, notes: &[NoteFit]) -> PianoModel
     if let Some(v) = med(&|n| Some(n.hammer_slope)) {
         m.hammer_slope = v;
     }
-    let corner = geo(notes
-        .iter()
-        .map(|n| n.hammer_hz / base.hammer_hz(n.key, n.velocity))
-        .collect());
-    m.hammer_soft_hz *= corner;
-    m.hammer_hard_hz *= corner;
-    // timbre: average each band over the notes that reached it
-    let mut timbre = Vec::new();
-    for c in third_octaves() {
-        let vals: Vec<f32> = notes
+    // octave stretch: how far each note sits from equal temperament, less
+    // a common offset (the recording's concert pitch)
+    if notes.len() >= 2 {
+        let shape = |k: f32| base.stretch_cents(k) / base.stretch.max(1e-3);
+        let pts: Vec<(f64, f64, f64)> = notes
             .iter()
-            .flat_map(|n| n.residual.iter())
-            .filter(|(f, _)| (f / c - 1.0).abs() < 0.01)
-            .map(|(_, d)| *d)
+            .map(|n| {
+                (
+                    shape(n.key) as f64,
+                    (1200.0 * (n.f1 / freq_of(n.key)).log2()) as f64,
+                    1.0,
+                )
+            })
             .collect();
-        if !vals.is_empty() {
-            timbre.push((c, vals.iter().sum::<f32>() / vals.len() as f32));
+        let spread = pts.iter().map(|p| p.0).fold(f64::MIN, f64::max)
+            - pts.iter().map(|p| p.0).fold(f64::MAX, f64::min);
+        if spread > 2.0 {
+            if let Some((_, s)) = fit_line(&pts) {
+                m.stretch = (s as f32).clamp(0.0, 3.0);
+            }
         }
     }
-    m.timbre = timbre;
+    // the hammer shows only where there are enough partials to see it
+    let corners: Vec<f32> = notes
+        .iter()
+        .filter(|n| n.partials.len() >= 12)
+        .map(|n| n.hammer_hz / base.hammer_hz(n.key, n.velocity))
+        .collect();
+    if let Some(corner) = median(corners) {
+        m.hammer_soft_hz *= corner;
+        m.hammer_hard_hz *= corner;
+    }
+    // timbre: what the fitted hammer and strike point leave unexplained,
+    // per key (several dynamics of one key averaged), less the board's
+    // own colour
+    let sr = notes[0].sample_rate as f32;
+    let colour = board_colour(base, sr);
+    let mut keys: Vec<f32> = notes.iter().map(|n| n.key).collect();
+    keys.sort_by(f32::total_cmp);
+    keys.dedup();
+    let mut by_key = Vec::new();
+    for &key in &keys {
+        let mut bands: Vec<Vec<f32>> = vec![Vec::new(); third_octaves().len()];
+        for n in notes.iter().filter(|n| n.key == key) {
+            let corner = m.hammer_hz(key, n.velocity);
+            let levels: Vec<(f32, f32)> = n
+                .partials
+                .iter()
+                .map(|p| {
+                    let db =
+                        20.0 * p.amp.max(1e-12).log10() - crate::body::band_at(&colour, p.freq);
+                    (
+                        p.freq,
+                        db - shape_db(&m, p.n, p.freq, m.strike, corner, m.hammer_slope),
+                    )
+                })
+                .collect();
+            let loudest = n.partials.iter().fold(0.0f32, |a, p| a.max(p.amp));
+            let kept: Vec<(f32, f32)> = levels
+                .into_iter()
+                .zip(&n.partials)
+                .filter(|(_, p)| p.amp > loudest * 1e-3)
+                .map(|(l, _)| l)
+                .collect();
+            if kept.is_empty() {
+                continue;
+            }
+            let offset = kept.iter().map(|l| l.1).sum::<f32>() / kept.len() as f32;
+            for (b, c) in third_octaves().iter().enumerate() {
+                for &(f, d) in &kept {
+                    if (f / c).log2().abs() <= 1.0 / 6.0 {
+                        bands[b].push(d - offset);
+                    }
+                }
+            }
+        }
+        let curve: Vec<(f32, f32)> = third_octaves()
+            .iter()
+            .zip(&bands)
+            .filter(|(_, v)| !v.is_empty())
+            .map(|(&c, v)| {
+                (
+                    c,
+                    (v.iter().sum::<f32>() / v.len() as f32).clamp(-15.0, 15.0),
+                )
+            })
+            .collect();
+        if !curve.is_empty() {
+            by_key.push((key, curve));
+        }
+    }
+    m.timbre_by_key = by_key;
+    m.timbre.clear();
     // the knock of the note nearest middle C
     if let Some(n) = notes
         .iter()
@@ -953,12 +1054,10 @@ pub fn piano_note(
 /// tangled up with beating to pin down from a few notes; it keeps the base
 /// piano's, scaled by what was measured.)
 fn calibrate(m: &mut PianoModel, base: &PianoModel, notes: &[NoteFit]) {
-    let geo = |v: &[f32]| {
-        (!v.is_empty())
-            .then(|| (v.iter().map(|x| x.max(1e-9).ln()).sum::<f32>() / v.len() as f32).exp())
-    };
     for _ in 0..10 {
-        let mut late = Vec::new();
+        // per note: how much louder the recording is than the piano at 2 and
+        // 4 s (sustain), and at 1 s (the aftersound's level)
+        let (mut late, mut early) = (Vec::new(), Vec::new());
         for n in notes {
             let x = piano_note(
                 m,
@@ -970,16 +1069,94 @@ fn calibrate(m: &mut PianoModel, base: &PianoModel, notes: &[NoteFit]) {
             let Ok(e) = analyse_note(&x, n.sample_rate, Some(n.key), n.velocity, m) else {
                 continue;
             };
-            // slopes are negative: the piano decaying faster gives a ratio > 1
-            late.push(e.shape.low_late_db_s.min(-0.01) / n.shape.low_late_db_s.min(-0.01));
+            let (r, p) = (n.shape.low_at, e.shape.low_at);
+            let d: Vec<f32> = [1, 2]
+                .iter()
+                .map(|&i| r[i] - p[i])
+                .filter(|d| d.is_finite())
+                .collect();
+            if !d.is_empty() {
+                late.push((n.key, d.iter().sum::<f32>() / d.len() as f32));
+            }
+            if (r[0] - p[0]).is_finite() {
+                early.push(r[0] - p[0]);
+            }
         }
-        // half steps (in log terms) so it settles rather than overshoots;
-        // and within a plausible range of the base piano's
-        if let Some(r) = geo(&late) {
-            m.sustain = (m.sustain * r.clamp(0.5, 2.0).sqrt())
-                .clamp(base.sustain / 4.0, base.sustain * 4.0);
+        // sustain by key: a level at middle C plus a slope each side, so the
+        // treble and bass can decay faster or slower than the base piano's
+        if !late.is_empty() {
+            // half steps: 10 dB short → sustain ×√2
+            let pts: Vec<(f32, f32)> = late
+                .iter()
+                .map(|&(k, d)| ((k - 60.0) / 12.0, 0.5 * (d / 10.0).clamp(-1.0, 1.0)))
+                .collect();
+            let (a, bass, treble) = piecewise_fit(&pts);
+            m.sustain = (m.sustain * a.exp2()).clamp(base.sustain / 4.0, base.sustain * 4.0);
+            let retune = |octaves: f32, slope: f32| (1.0 / (1.0 / octaves - slope)).clamp(0.6, 8.0);
+            if bass != 0.0 {
+                m.sustain_bass_octaves = retune(m.sustain_bass_octaves, bass);
+            }
+            if treble != 0.0 {
+                m.sustain_treble_octaves = retune(m.sustain_treble_octaves, treble);
+            }
+        }
+        if let Some(d) = median(early) {
+            // the recording's first second falls less far: more aftersound
+            let r = 10f32.powf(0.5 * d.clamp(-12.0, 12.0) / 20.0);
+            m.aftersound = (m.aftersound * r)
+                .clamp(base.aftersound / 2.5, base.aftersound * 2.5)
+                .clamp(0.03, 0.6);
         }
     }
+}
+
+/// Fits `y = a + bass·min(x, 0) + treble·max(x, 0)` to `(x, y)` by least
+/// squares, leaving a slope at 0 when no point is on its side.
+#[allow(clippy::needless_range_loop)]
+fn piecewise_fit(points: &[(f32, f32)]) -> (f32, f32, f32) {
+    let has_bass = points.iter().any(|p| p.0 < -0.25);
+    let has_treble = points.iter().any(|p| p.0 > 0.25);
+    let cols = |x: f32| {
+        [
+            1.0,
+            if has_bass { x.min(0.0) } else { 0.0 },
+            if has_treble { x.max(0.0) } else { 0.0 },
+        ]
+    };
+    // normal equations, 3×3, with a little ridge so missing sides stay at 0
+    let mut ata = [[0.0f64; 3]; 3];
+    let mut aty = [0.0f64; 3];
+    for &(x, y) in points {
+        let c = cols(x);
+        for i in 0..3 {
+            aty[i] += (c[i] * y) as f64;
+            for j in 0..3 {
+                ata[i][j] += (c[i] * c[j]) as f64;
+            }
+        }
+    }
+    for (i, row) in ata.iter_mut().enumerate() {
+        row[i] += 1e-3;
+    }
+    // Gaussian elimination
+    let mut a = ata;
+    let mut b = aty;
+    for i in 0..3 {
+        let p = a[i][i];
+        for j in (i + 1)..3 {
+            let f = a[j][i] / p;
+            for k in i..3 {
+                a[j][k] -= f * a[i][k];
+            }
+            b[j] -= f * b[i];
+        }
+    }
+    let mut x = [0.0f64; 3];
+    for i in (0..3).rev() {
+        let s: f64 = ((i + 1)..3).map(|k| a[i][k] * x[k]).sum();
+        x[i] = (b[i] - s) / a[i][i];
+    }
+    (x[0] as f32, x[1] as f32, x[2] as f32)
 }
 
 /// A readable summary of one note's measurements: the ones a single note
@@ -1039,9 +1216,9 @@ pub fn model_report(fitted: &PianoModel, base: &PianoModel) -> String {
     }
     let _ = writeln!(
         s,
-        "  strike point 1/{:.1}, timbre correction over {} bands, {}",
+        "  strike point 1/{:.1}, timbre measured at {} keys, {}",
         1.0 / fitted.strike,
-        fitted.timbre.len(),
+        fitted.timbre_by_key.len(),
         if fitted.knock_sample.is_some() {
             "recorded knock"
         } else {

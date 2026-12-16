@@ -245,11 +245,10 @@ fn the_analyser_finds_a_pianos_numbers_in_its_sound() {
     // …but the fitted piano decays the way the recording does
     let replay = ichos_piano::analysis::piano_note(&fitted, 48.0, velocity, 48_000, 7.0);
     let heard = analyse_note(&replay, 48_000, Some(48.0), velocity, &fitted).unwrap();
-    let decay_ratio = heard.shape.low_late_db_s / fit.shape.low_late_db_s;
-    assert!(
-        (0.75..1.33).contains(&decay_ratio),
-        "decays differ by {decay_ratio}"
-    );
+    for i in 1..3 {
+        let gap = (heard.shape.low_at[i] - fit.shape.low_at[i]).abs();
+        assert!(gap < 4.0, "level {} s in differs by {gap} dB", [1, 2, 4][i]);
+    }
     // the fitted piano's strings are now much closer to the grand's
     let gap = |m: &model::PianoModel| {
         (m.inharmonicity(48.0) / truth.inharmonicity(48.0))
