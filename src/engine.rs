@@ -1043,6 +1043,189 @@ pub fn bridge_force(
     out
 }
 
+/// The undamped strings of every key, ringing in sympathy through the
+/// bridge: with the sustain pedal down, all of them; otherwise only the
+/// top keys (no dampers) and keys held down silently.
+#[derive(Debug, Clone)]
+pub struct Sympathetic {
+    /// One bank per soundboard zone, so each feeds its own part of the board.
+    banks: [Bank; ZONES],
+    /// For each key: its zone and its modes' range in that bank.
+    keys: Vec<(usize, std::ops::Range<usize>)>,
+    /// Each key's current damper setting.
+    damper: [f32; 128],
+    /// Bridge displacement (integrated velocity) driving the strings.
+    xi: f32,
+    sample_rate: f32,
+    /// Bridge admittance used to turn force into bridge velocity.
+    y_mean: f32,
+    built_for: (f32, f32, f32, usize),
+}
+
+/// Partials per sympathetic string.
+const SYM_PARTIALS: usize = 12;
+
+impl Default for Sympathetic {
+    fn default() -> Self {
+        let per_zone = 128 * SYM_PARTIALS / ZONES + 64;
+        Self {
+            banks: std::array::from_fn(|_| Bank::with_capacity(per_zone)),
+            keys: Vec::new(),
+            damper: [1.0; 128],
+            xi: 0.0,
+            sample_rate: 48_000.0,
+            y_mean: 1e-3,
+            built_for: (0.0, 0.0, 0.0, usize::MAX),
+        }
+    }
+}
+
+impl Sympathetic {
+    /// Allocates for 88 keys. Off the audio thread.
+    pub fn prepare(&mut self, sample_rate: f64) {
+        *self = Self::default();
+        self.sample_rate = sample_rate as f32;
+        self.keys = Vec::with_capacity(128);
+    }
+
+    /// (Re)tunes every string to `model`: no allocation once prepared.
+    /// `id` identifies the model, so it's redone only when something changed.
+    pub fn tune(
+        &mut self,
+        model: &PianoModel,
+        board: &Board,
+        tune: f32,
+        stretch: f32,
+        sustain: f32,
+        id: usize,
+    ) {
+        if self.built_for == (tune, stretch, sustain, id) && !self.keys.is_empty() {
+            return;
+        }
+        self.built_for = (tune, stretch, sustain, id);
+        for b in &mut self.banks {
+            b.clear();
+        }
+        self.keys.clear();
+        let sr = self.sample_rate;
+        for key in 0..128u8 {
+            let k = key as f32;
+            if !(21.0..=108.0).contains(&k) {
+                self.keys.push((0, 0..0));
+                continue;
+            }
+            let zone = zone_weights(k)
+                .iter()
+                .enumerate()
+                .max_by(|a, b| a.1.total_cmp(b.1))
+                .map_or(1, |z| z.0);
+            let bank = &mut self.banks[zone];
+            let start = bank.len();
+            let f1 = (tune
+                * 440.0
+                * ((k - 69.0 + model.stretch_cents(k) * stretch / 100.0) / 12.0).exp2())
+                as f64;
+            let spec = StringSpec::new(model, k as f64, f1);
+            let b = model.inharmonicity(k) as f64;
+            let norm = (1.0 + b).sqrt();
+            let sigma0 = LN_1000 as f64 / (model.sustain_t60(k) * sustain) as f64;
+            let couple = spec.impedance * 2.0 * f1 * model.coupling as f64;
+            let mass = spec.modal_mass();
+            for n in 1..=SYM_PARTIALS {
+                let nf = n as f64;
+                let f = f1 * nf * (1.0 + b * nf * nf).sqrt() / norm;
+                if f > 0.45 * sr as f64 || f > 8000.0 {
+                    break;
+                }
+                let w = 2.0 * std::f64::consts::PI * f;
+                let sigma = sigma0 + model.hf_loss as f64 * (f * 1e-3).powi(2);
+                let y = board.admittance(k as f64, f).scale(couple);
+                let bridge = spec.tension * nf * std::f64::consts::PI / spec.length
+                    * if n % 2 == 1 { 1.0 } else { -1.0 };
+                // moving the string's end drives each mode through the same
+                // coupling it pulls on the bridge with (reciprocity); the
+                // state holds the bridge force, so the drive is bridge²
+                let inj = bridge * bridge / (mass * w) / sr as f64;
+                bank.push(
+                    C64::new(-sigma, w) - y,
+                    sr,
+                    C64::new(1.0, 0.0),
+                    C64::default(),
+                    C64::new(inj, 0.0),
+                );
+            }
+            self.keys.push((zone, start..bank.len()));
+        }
+        for b in &mut self.banks {
+            // their output weights are 1: nothing to fold but the flag
+            b.unfolded = false;
+        }
+        self.damper = [-1.0; 128];
+        self.y_mean = (board.admittance(60.0, 500.0).abs() as f32).max(1e-4);
+    }
+
+    /// Sets each key's damper from `engage(key)`: 0 lifted, 1 down, and 2
+    /// for keys already sounding as voices, which stay silent here.
+    pub fn set_dampers(&mut self, model: &PianoModel, engage: impl Fn(usize) -> f32) {
+        let sr = self.sample_rate;
+        for (key, (zone, range)) in self.keys.iter().enumerate() {
+            if range.is_empty() {
+                continue;
+            }
+            let k = key as f32;
+            let wanted = engage(key);
+            // keys sounding as voices are muted here; the top keys have no dampers
+            let e = if wanted > 1.5 {
+                30.0
+            } else if k >= model.undamped_from {
+                0.0
+            } else {
+                wanted
+            };
+            if (e - self.damper[key]).abs() < 0.02 {
+                continue;
+            }
+            self.damper[key] = e;
+            let sigma = e * LN_1000 / model.damper_t60(k);
+            self.banks[*zone].set_damping(range.clone(), sr, |_| sigma);
+        }
+    }
+
+    /// Rings the strings from the bridge force `drive` (unscaled), adding
+    /// their sound to the zones, times `gain`.
+    pub fn process(&mut self, drive: &[f32], gain: f32, zones: &mut [&mut [f32]; ZONES]) {
+        if self.keys.is_empty() || gain <= 0.0 {
+            return;
+        }
+        let n = drive.len().min(MAX_CHUNK);
+        let mut xi = [0.0f32; MAX_CHUNK];
+        let dt = 1.0 / self.sample_rate;
+        for (x, &f) in xi[..n].iter_mut().zip(drive) {
+            // bridge velocity = force × admittance; displacement its integral
+            self.xi = self.xi * 0.9995 + f * self.y_mean * dt;
+            *x = self.xi;
+        }
+        for (bank, zone) in self.banks.iter_mut().zip(zones.iter_mut()) {
+            let mut out = [0.0f32; MAX_CHUNK];
+            bank.render_driven(&xi[..n], &mut out[..n]);
+            for (o, x) in zone[..n].iter_mut().zip(&out[..n]) {
+                *o += x * gain;
+            }
+        }
+    }
+
+    pub fn reset(&mut self) {
+        for b in &mut self.banks {
+            for i in 0..b.len() {
+                let (bb, l) = at(i);
+                b.re[bb][l] = 0.0;
+                b.im[bb][l] = 0.0;
+            }
+        }
+        self.xi = 0.0;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1092,6 +1275,40 @@ mod tests {
         let hf = |x: &[f32]| rms(&x.windows(2).map(|w| w[1] - w[0]).collect::<Vec<_>>()) / rms(x);
         assert!(hf(&hard[..4800]) > 1.3 * hf(&soft[..4800]), "and brighter");
         assert!(rms(&hard[40_000..]) < 0.3 * rms(&hard[..4800]), "it decays");
+    }
+
+    #[test]
+    fn sympathetic_strings_ring_only_with_dampers_up() {
+        let m = model::concert_grand();
+        let board = Board::new(&m);
+        let ring = |lifted: bool| {
+            let mut s = Sympathetic::default();
+            s.prepare(48_000.0);
+            s.tune(&m, &board, 1.0, 1.0, 1.0, 0);
+            s.set_dampers(&m, |_| if lifted { 0.0 } else { 1.0 });
+            // a burst of a C3 played elsewhere
+            let x = bridge_force(&m, &board, 48, 0.8, 48_000.0, 4_800);
+            let mut zones = [[0.0f32; MAX_CHUNK]; ZONES];
+            let mut energy = 0.0;
+            for block in 0..400 {
+                let mut drive = [0.0f32; MAX_CHUNK];
+                for (i, d) in drive.iter_mut().enumerate() {
+                    *d = x.get(block * MAX_CHUNK + i).copied().unwrap_or(0.0);
+                }
+                for z in &mut zones {
+                    z.fill(0.0);
+                }
+                let [a, b, c] = &mut zones;
+                s.process(&drive, 1.0, &mut [&mut a[..], &mut b[..], &mut c[..]]);
+                if block > 200 {
+                    energy += zones.iter().flatten().map(|v| v * v).sum::<f32>();
+                }
+            }
+            energy
+        };
+        let (up, down) = (ring(true), ring(false));
+        assert!(up > 0.0 && up.is_finite());
+        assert!(up > 100.0 * down, "{up} vs {down}");
     }
 
     #[test]

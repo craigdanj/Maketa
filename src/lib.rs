@@ -12,8 +12,10 @@
 //!   each partial loses energy at the bridge and how the sound radiates to a
 //!   spaced pair of microphones over the lid.
 //! - **Dampers and pedals**: dampers settle on the strings as keys are
-//!   released, partly when half-pedalling; the soft pedal (CC 67) shifts the
-//!   hammers to strike one string fewer, with softer felt.
+//!   released, partly when half-pedalling; with them lifted every other
+//!   string rings in sympathy through the bridge (keys held down silently
+//!   too); the soft pedal (CC 67) shifts the hammers to strike one string
+//!   fewer, with softer felt.
 //!
 //! Six pianos are built in, and `piano-analyze` fits a seventh to your own
 //! recordings ([`analysis`]).
@@ -25,14 +27,14 @@ pub mod model;
 pub mod physics;
 
 use body::Body;
-use engine::{MAX_CHUNK, PianoVoice, PlayContext, Rng, ZONES};
+use engine::{MAX_CHUNK, PianoVoice, PlayContext, Rng, Sympathetic, ZONES};
 use ichos::dsp::{Reverb, Smoother, db_to_gain};
 use ichos::gui::{
     FileDialog, Keyboard, PresetBar, cpu_meter, create_editor, egui, file_slot, param_choice,
     param_slider, undo_buttons,
 };
 use ichos::prelude::*;
-use ichos::voices::{Stealing, VoiceConfig, Voices};
+use ichos::voices::{Stealing, Voice, VoiceConfig, Voices};
 use ichos::{
     EventReceiver, EventSender, LoadReceiver, LoadStatus, Loader, PluginState, Preset,
     PresetLibrary, event_queue, loader,
@@ -47,7 +49,7 @@ const VOICES: usize = 64;
 const CUSTOM_IDLE: &str = "No recording loaded (plays the Concert Grand)";
 /// Output gain from bridge force, so a mezzo-forte middle C sits well below
 /// full scale.
-const NOTE_LEVEL: f32 = 0.0075;
+const NOTE_LEVEL: f32 = 0.0068;
 
 /// Which piano plays.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -340,6 +342,7 @@ pub struct IchosPiano {
     custom: Option<LoadedPiano>,
     shared: Arc<Shared>,
     receiver: LoadReceiver<LoadedPiano>,
+    sympathetic: Sympathetic,
     reverb: Reverb,
     gain: Smoother,
     current: usize,
@@ -391,6 +394,7 @@ impl Default for IchosPiano {
                 sample_rate: AtomicU32::new(0),
             }),
             receiver,
+            sympathetic: Sympathetic::default(),
             reverb: Reverb::default(),
             gain: Smoother::new(20.0),
             current: usize::MAX,
@@ -483,6 +487,7 @@ impl Plugin for IchosPiano {
             .map(|m| Body::build(m, sr).expect("built-in pianos build"))
             .collect();
         self.reverb.prepare(config.sample_rate, 2);
+        self.sympathetic.prepare(config.sample_rate);
         let n = config.max_block_frames.max(1);
         for buf in self.zones.iter_mut().chain([
             &mut self.drive,
@@ -509,6 +514,7 @@ impl Plugin for IchosPiano {
 
     fn reset(&mut self) {
         self.voices.reset();
+        self.sympathetic.reset();
         self.reverb.reset();
         for b in &mut self.bodies {
             b.reset();
@@ -640,6 +646,7 @@ impl Plugin for IchosPiano {
         self.pedal_smooth += k * (self.sustain_pedal - self.pedal_smooth);
         let lift = pedal_lift(self.pedal_smooth);
         let keys_down = self.keys_down;
+        let mut sounding = [false; 128];
         for v in self.voices.voices_mut() {
             let engage = if keys_down[v.key() as usize] {
                 0.0
@@ -647,7 +654,22 @@ impl Plugin for IchosPiano {
                 1.0 - lift
             };
             v.set_damper(&ctx, engage);
+            if v.is_active() {
+                sounding[v.key() as usize] = true;
+            }
         }
+        // every other string: free with the pedal, or held down silently
+        self.sympathetic
+            .tune(model, board, ctx.tune, ctx.stretch, ctx.sustain, id);
+        self.sympathetic.set_dampers(model, |key| {
+            if sounding[key] {
+                2.0
+            } else if keys_down[key] {
+                0.0
+            } else {
+                1.0 - lift
+            }
+        });
 
         let [z0, z1, z2] = &mut self.zones;
         let (z0, z1, z2) = (&mut z0[..frames], &mut z1[..frames], &mut z2[..frames]);
@@ -672,6 +694,18 @@ impl Plugin for IchosPiano {
                 }
             });
         self.pedal_noise.render(z1);
+        let resonance = NOTE_LEVEL * model.resonance * p.resonance.value();
+        let mut start = 0;
+        while start < frames {
+            let n = (frames - start).min(MAX_CHUNK);
+            let r = start..start + n;
+            self.sympathetic.process(
+                &drive[r.clone()],
+                resonance,
+                &mut [&mut z0[r.clone()], &mut z1[r.clone()], &mut z2[r]],
+            );
+            start += n;
+        }
 
         let (ol, or) = (&mut self.out_l[..frames], &mut self.out_r[..frames]);
         ol.fill(0.0);
