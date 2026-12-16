@@ -19,4 +19,5 @@
 //! Six pianos are built in, and `piano-analyze` fits a seventh to your own
 //! recordings ([`analysis`]).
 
+pub mod engine;
 pub mod model;
