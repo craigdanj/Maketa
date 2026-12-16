@@ -1,8 +1,8 @@
 # Ichos Piano
 
-A modelled acoustic piano built on [Ichos](https://github.com/craigdanj/Ichos).
+A physically modelled acoustic piano built on [Ichos](https://github.com/craigdanj/Ichos).
 It runs as a standalone app and as a CLAP, VST3 or LV2 plugin. It uses no
-samples: every note is calculated from a physical description of the piano.
+samples: every note is simulated from a physical description of the piano.
 
 ## Pianos
 
@@ -18,24 +18,33 @@ samples: every note is calculated from a physical description of the piano.
 
 ## How it works
 
-- **Strings.** Every partial of every string is its own decaying
-  oscillator. Partials are pitched by the string's stiffness
-  (inharmonicity B) and by a tuner's octave stretch. Each partial has a
-  prompt mode, plus one aftersound mode per string. Together they produce
-  the double decay and unison beating of a real piano.
-- **Hammers.** The felt gets harder the harder it is hit, so loud notes are
-  brighter as well as louder. The point where the hammer strikes leaves some
-  partials weak.
-- **Soundboard.** A stereo response made of hundreds of board modes. The
-  strings and each note's knock are convolved with it.
+- **Strings** are scaled across the keyboard like a real grand: length,
+  mass, winding and tension. Every partial of every string is a damped
+  oscillator at the stiff string's frequency.
+- **Hammers** are felt that stiffens as it's squeezed (F = K·δᵖ, with
+  hysteresis), simulated sample by sample against the strings' actual
+  motion while they touch. Loudness, brightness and the shape of the attack
+  all follow from how hard the key is struck.
+- **Coupled unisons.** The 2–3 strings of a note pull on each other
+  through the bridge. Moving together they lose energy to the soundboard
+  quickly (the prompt sound); out of step they ring on (the aftersound).
+  Their beating follows from the unison tuning.
+- **Soundboard.** Hundreds of board modes set, for every partial of every
+  key, how much energy it loses at the bridge (so each partial decays at its
+  own rate), and how the sound radiates.
+- **Longitudinal force.** Strings stretch as they swing; that extra tension
+  pulls on the bridge too, giving loud bass notes their metallic edge.
+- **Sympathetic resonance.** All 88 keys' strings are driven by the
+  bridge. With the sustain pedal down every string rings along; with it
+  up, only the top keys (which have no dampers) and keys held down silently.
 - **Dampers and pedals.**
-  - Dampers stop notes when you release a key. The top octave and a half has
-    no dampers, as on a real piano.
-  - Sustain pedal (CC 64), including half-pedalling: lets the other strings
-    ring in sympathy.
-  - Soft pedal (CC 67): moves the hammers onto softer felt.
-- **Voicing.** Each piano is levelled key by key, so the keyboard plays
-  evenly.
+  - Dampers settle on the strings as keys are released, partly when
+    half-pedalling (sustain, CC 64).
+  - Soft pedal (CC 67): the hammers strike one string fewer, with softer felt.
+- **Microphones**: close (inside the lid), player, classical (out front) or
+  hall, each with its own tone, width, reflections and amount of room.
+- **Voicing.** Each piano is levelled key by key, and the six pianos are
+  voiced against recordings of real grands.
 
 ## Build
 
@@ -68,15 +77,21 @@ cargo run --release --example demo -- out --piano my-grand.ichospiano
 
 ### What gets measured
 
-| From the recording | How reliable |
+| From the recordings | How |
 |---|---|
-| String inharmonicity B | Accurate from one note |
-| Hammer strike point | Accurate when about ten or more partials are clear |
-| Tone, as a timbre correction | Matches the recorded note at its velocity |
+| String inharmonicity B | Measured directly |
+| Octave stretch | Measured from the notes' tuning |
+| Hammer strike point | From the pattern of weak partials |
+| Hammer hardness | Fitted by playing the model until its brightness matches |
+| String sustain (bass, middle, treble) and board coupling | Fitted by playing the model until its decay energy matches |
+| Tone per key | What's left between each recorded partial and the model's |
 | Hammer, action and case knock | Cut out of the recording and played back |
-| Sustain | Fitted by playing the model and matching its decay to the recording's |
-| High-frequency loss | Measured |
-| Prompt and aftersound split, unison detune | Kept close to the base piano unless several notes agree |
+| Unison detune | Kept from the base piano unless several notes agree |
+
+The analyser plays each note through the model and adjusts until it
+matches, so it fits what you hear. From a single note the split between
+string sustain and soundboard coupling is uncertain; several notes across
+the keyboard pin it down.
 
 ### Recording tips
 
