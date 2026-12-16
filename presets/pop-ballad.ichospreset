@@ -1,0 +1,12 @@
+ichos-preset 1
+name = Pop Ballad
+category = Grand
+author = Ichos
+comment = Bright studio grand with a light touch and a short room.
+ichos-state 1
+piano = 1
+brightness = 0.25
+touch = 0.8
+room = 0.18
+room_size = 1.4
+width = 1.2

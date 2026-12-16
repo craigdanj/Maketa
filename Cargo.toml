@@ -7,9 +7,14 @@ license = "MIT"
 rust-version = "1.85"
 authors = ["CJ"]
 publish = false
+default-run = "ichos-piano"
 
 [lib]
 crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "ichos-piano"
+path = "src/main.rs"
 
 [dependencies]
 ichos = { path = "../Ichos/crates/ichos", features = ["clap", "vst3", "lv2"] }

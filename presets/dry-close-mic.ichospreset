@@ -1,0 +1,10 @@
+ichos-preset 1
+name = Dry Close Mic
+category = Grand
+author = Ichos
+comment = Concert grand, mics in the lid, no room.
+ichos-state 1
+piano = 0
+room = 0
+width = 1.3
+brightness = 0.1

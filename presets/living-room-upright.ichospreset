@@ -1,0 +1,10 @@
+ichos-preset 1
+name = Living Room Upright
+category = Upright
+author = Ichos
+comment = An upright in a furnished room.
+ichos-state 1
+piano = 3
+room = 0.12
+room_size = 0.7
+width = 0.8

@@ -1,0 +1,10 @@
+ichos-preset 1
+name = Concert Hall
+category = Grand
+author = Ichos
+comment = The concert grand from the third row of a hall.
+ichos-state 1
+piano = 0
+room = 0.35
+room_size = 2.6
+width = 1.0

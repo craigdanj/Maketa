@@ -1,0 +1,11 @@
+ichos-preset 1
+name = Late Night Felt
+category = Felt
+author = Ichos
+comment = Felt piano, close and soft, with every creak of the action.
+ichos-state 1
+piano = 4
+mechanics = 1.4
+room = 0.1
+room_size = 0.9
+touch = 1.2

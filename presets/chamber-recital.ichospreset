@@ -1,0 +1,10 @@
+ichos-preset 1
+name = Chamber Recital
+category = Grand
+author = Ichos
+comment = The warm Vienna grand in a wooden chamber hall.
+ichos-state 1
+piano = 2
+room = 0.25
+room_size = 1.9
+resonance = 1.3
