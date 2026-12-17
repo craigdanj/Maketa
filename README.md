@@ -40,6 +40,9 @@ samples: every note is simulated from a physical description of the piano.
 - **Sympathetic resonance.** All 88 keys' strings are driven by the
   bridge. With the sustain pedal down every string rings along; with it
   up, only the top keys (which have no dampers) and keys held down silently.
+- **Duplex.** The short lengths of treble wire beyond the bridge ring
+  freely, near but never on the notes' harmonics: the shimmer between a
+  treble note's partials. Below middle C they're mostly muted with cloth.
 - **Dampers and pedals.**
   - Dampers settle on the strings as keys are released, partly when
     half-pedalling (sustain, CC 64).
