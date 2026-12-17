@@ -75,8 +75,13 @@ pub struct PianoModel {
     pub triple_strings_from: f32,
     /// Octave stretch (1 = a typical tuner's stretch).
     pub stretch: f32,
-    /// How strongly strings and soundboard couple (scales the bridge's pull).
+    /// How strongly strings and soundboard couple (scales the bridge's pull),
+    /// and how many times stronger per octave below middle C it gets for
+    /// the low partials (below a few hundred Hz): the bass bridge drives the
+    /// board's large low modes, so bass notes hand over their first energy
+    /// faster while their upper partials ring on.
     pub coupling: f32,
+    pub coupling_bass: f32,
     /// How much of a blow goes into the strings' sideways motion, which
     /// barely moves the bridge and so rings for a long time.
     pub polarization: f32,
@@ -224,6 +229,13 @@ impl PianoModel {
         }
     }
 
+    /// String–soundboard coupling at `key` for a partial at `hz`.
+    pub fn coupling_at(&self, key: f32, hz: f32) -> f32 {
+        let octaves = ((60.0 - key) / 12.0).max(0.0);
+        let low = 1.0 / (1.0 + (hz / BASS_COUPLING_HZ).powi(2));
+        self.coupling * (1.0 + ((octaves * self.coupling_bass).exp2() - 1.0) * low)
+    }
+
     /// Strings per note.
     pub fn strings(&self, key: f32) -> usize {
         if key < self.single_strings_below {
@@ -288,6 +300,7 @@ pub fn concert_grand() -> PianoModel {
         triple_strings_from: 45.0,
         stretch: 1.0,
         coupling: 1.6,
+        coupling_bass: 1.0,
         polarization: 0.08,
         longitudinal: 1.0,
         strike: 0.118,
@@ -493,6 +506,9 @@ pub fn built_in() -> Vec<PianoModel> {
 
 // ----------------------------------------------------------------- files
 
+/// Where the bass's extra coupling fades out (Hz).
+const BASS_COUPLING_HZ: f32 = 400.0;
+
 const MAGIC: &str = "ichos-piano 3";
 
 impl PianoModel {
@@ -520,6 +536,7 @@ impl PianoModel {
             ("triple_strings_from", &mut self.triple_strings_from),
             ("stretch", &mut self.stretch),
             ("coupling", &mut self.coupling),
+            ("coupling_bass", &mut self.coupling_bass),
             ("polarization", &mut self.polarization),
             ("longitudinal", &mut self.longitudinal),
             ("strike", &mut self.strike),
@@ -640,6 +657,7 @@ impl PianoModel {
             model.hammer_p_slope_treble = model.hammer_p_slope;
             model.hammer_k_slope_bass -= 3.0 * model.hammer_p_slope;
             model.hammer_k_slope_treble -= 3.0 * model.hammer_p_slope;
+            model.coupling_bass = 0.0;
         }
         if knock_rate > 0 && !knock.is_empty() {
             model.knock_sample = Some(Arc::new(KnockSample {
@@ -688,6 +706,9 @@ impl PianoModel {
         if !(0.0..=4.0).contains(&self.coupling) {
             return Err("coupling must be between 0 and 4".into());
         }
+        if !(-1.0..=2.0).contains(&self.coupling_bass) {
+            return Err("coupling_bass must be between -1 and 2".into());
+        }
         Ok(())
     }
 }
@@ -718,6 +739,7 @@ mod tests {
         assert_eq!(m.hammer_p_slope_treble, 0.15);
         assert!((m.hammer_k_slope_bass + 0.05).abs() < 1e-6);
         assert!((m.hammer_k_slope_treble + 0.09).abs() < 1e-6);
+        assert_eq!(m.coupling_bass, 0.0);
     }
 
     #[test]

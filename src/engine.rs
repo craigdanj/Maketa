@@ -850,7 +850,7 @@ impl PianoVoice {
         let norm = (1.0 + b).sqrt();
         let top = (0.45 * sr as f64).min(18_000.0);
         let sigma0 = LN_1000 as f64 / (m.sustain_t60(key) * ctx.sustain) as f64;
-        let couple = spec.impedance * 2.0 * f1 * (m.coupling * ctx.coupling) as f64;
+        let couple = spec.impedance * 2.0 * f1 * ctx.coupling as f64;
         let modal_mass = spec.modal_mass();
         let pol = m.polarization as f64;
         let mut d = [C64::default(); 3];
@@ -868,7 +868,10 @@ impl PianoVoice {
                 let ratio = (cents[s] as f64 / 1200.0).exp2();
                 *dd = C64::new(-sigma, w * ratio);
             }
-            let y = ctx.board.admittance(key as f64, f).scale(couple);
+            let y = ctx
+                .board
+                .admittance(key as f64, f)
+                .scale(couple * m.coupling_at(key, f as f32) as f64);
             let shape = (std::f64::consts::PI * nf * spec.strike).sin();
             let bridge = spec.tension * nf * std::f64::consts::PI / spec.length
                 * if n % 2 == 1 { 1.0 } else { -1.0 }
@@ -1129,7 +1132,7 @@ impl Sympathetic {
             let b = model.inharmonicity(k) as f64;
             let norm = (1.0 + b).sqrt();
             let sigma0 = LN_1000 as f64 / (model.sustain_t60(k) * sustain) as f64;
-            let couple = spec.impedance * 2.0 * f1 * model.coupling as f64;
+            let couple = spec.impedance * 2.0 * f1;
             let mass = spec.modal_mass();
             for n in 1..=SYM_PARTIALS {
                 let nf = n as f64;
@@ -1139,7 +1142,9 @@ impl Sympathetic {
                 }
                 let w = 2.0 * std::f64::consts::PI * f;
                 let sigma = sigma0 + model.hf_loss as f64 * (f * 1e-3).powi(2);
-                let y = board.admittance(k as f64, f).scale(couple);
+                let y = board
+                    .admittance(k as f64, f)
+                    .scale(couple * model.coupling_at(k, f as f32) as f64);
                 let bridge = spec.tension * nf * std::f64::consts::PI / spec.length
                     * if n % 2 == 1 { 1.0 } else { -1.0 };
                 // moving the string's end drives each mode through the same
