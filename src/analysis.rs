@@ -18,7 +18,7 @@
 //! the range pin down how the piano changes from bass to treble.
 
 use crate::body::{Body, band_power, radiation_ir, third_octaves};
-use crate::engine::{MAX_CHUNK, MAX_PARTIALS, PianoVoice, PlayContext, ZONES};
+use crate::engine::{MAX_CHUNK, MAX_PARTIALS, PianoVoice, PlayContext, Sympathetic, ZONES};
 use crate::model::{KnockSample, LN_1000, PianoModel};
 use crate::physics::Board;
 use ichos::dsp::{Complex32, Fft};
@@ -900,6 +900,12 @@ pub fn fit_model(base: &PianoModel, name: &str, notes: &[NoteFit]) -> PianoModel
         }));
     }
     calibrate(&mut m, base, notes);
+    // a piano whose strings hand their energy to the board faster moves its
+    // bridge more, and would ring its duplex louder against its notes than
+    // the base piano does; keep that balance as the base piano's
+    let keep = (base.coupling / m.coupling.max(1e-3)).min(1.0);
+    m.duplex *= keep;
+    m.duplex_tenor *= keep;
     m
 }
 
@@ -980,6 +986,12 @@ fn render_note(
     };
     let mut voice = PianoVoice::new(0);
     voice.strike_now(key.round().clamp(0.0, 127.0) as u8, freq_of(key), velocity);
+    // the other strings and the duplex ring along, as in the instrument
+    let mut free = Sympathetic::default();
+    free.prepare(sr as f64);
+    free.tune(m, board, 1.0, 1.0, 1.0, 0);
+    let played = key.round() as usize;
+    free.set_dampers(m, |k| if k == played { 2.0 } else { 1.0 });
     let frames = (seconds * sr) as usize;
     let mut out = vec![0.0f32; frames];
     let mut start = 0;
@@ -995,6 +1007,11 @@ fn render_note(
                 &mut [&mut a[..n], &mut b[..n], &mut c[..n]],
                 &mut drive[..n],
                 &mut direct[..n],
+            );
+            free.process(
+                &drive[..n],
+                m.resonance,
+                &mut [&mut a[..n], &mut b[..n], &mut c[..n]],
             );
         }
         for (conv, zone) in zones.iter_mut().zip(&z) {
