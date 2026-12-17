@@ -66,8 +66,11 @@ pub struct PianoModel {
     pub sustain: f32,
     pub sustain_bass_octaves: f32,
     pub sustain_treble_octaves: f32,
-    /// Extra internal loss per kHz² of partial frequency (1/s).
+    /// Extra internal loss per kHz² of partial frequency (1/s), and how many
+    /// times smaller it gets per octave below middle C: the bass's wound
+    /// strings keep their upper partials ringing far longer.
     pub hf_loss: f32,
+    pub hf_loss_bass: f32,
     /// Spread of a note's 2–3 strings (cents).
     pub unison_cents: f32,
     /// Keys below this have one string, from `triple_strings_from` three.
@@ -229,6 +232,12 @@ impl PianoModel {
         }
     }
 
+    /// Extra internal loss per kHz² at `key`.
+    pub fn hf_loss_at(&self, key: f32) -> f32 {
+        let octaves = ((60.0 - key) / 12.0).max(0.0);
+        self.hf_loss * (-octaves * self.hf_loss_bass).exp2()
+    }
+
     /// String–soundboard coupling at `key` for a partial at `hz`.
     pub fn coupling_at(&self, key: f32, hz: f32) -> f32 {
         let octaves = ((60.0 - key) / 12.0).max(0.0);
@@ -295,6 +304,7 @@ pub fn concert_grand() -> PianoModel {
         sustain_bass_octaves: 6.0,
         sustain_treble_octaves: 2.0,
         hf_loss: 0.12,
+        hf_loss_bass: 1.0,
         unison_cents: 0.6,
         single_strings_below: 29.0,
         triple_strings_from: 45.0,
@@ -531,6 +541,7 @@ impl PianoModel {
             ("sustain_bass_octaves", &mut self.sustain_bass_octaves),
             ("sustain_treble_octaves", &mut self.sustain_treble_octaves),
             ("hf_loss", &mut self.hf_loss),
+            ("hf_loss_bass", &mut self.hf_loss_bass),
             ("unison_cents", &mut self.unison_cents),
             ("single_strings_below", &mut self.single_strings_below),
             ("triple_strings_from", &mut self.triple_strings_from),
@@ -658,6 +669,7 @@ impl PianoModel {
             model.hammer_k_slope_bass -= 3.0 * model.hammer_p_slope;
             model.hammer_k_slope_treble -= 3.0 * model.hammer_p_slope;
             model.coupling_bass = 0.0;
+            model.hf_loss_bass = 0.0;
         }
         if knock_rate > 0 && !knock.is_empty() {
             model.knock_sample = Some(Arc::new(KnockSample {
@@ -706,6 +718,9 @@ impl PianoModel {
         if !(0.0..=4.0).contains(&self.coupling) {
             return Err("coupling must be between 0 and 4".into());
         }
+        if !(-1.0..=3.0).contains(&self.hf_loss_bass) {
+            return Err("hf_loss_bass must be between -1 and 3".into());
+        }
         if !(-1.0..=2.0).contains(&self.coupling_bass) {
             return Err("coupling_bass must be between -1 and 2".into());
         }
@@ -740,6 +755,7 @@ mod tests {
         assert!((m.hammer_k_slope_bass + 0.05).abs() < 1e-6);
         assert!((m.hammer_k_slope_treble + 0.09).abs() < 1e-6);
         assert_eq!(m.coupling_bass, 0.0);
+        assert_eq!(m.hf_loss_bass, 0.0);
     }
 
     #[test]

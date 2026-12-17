@@ -851,6 +851,7 @@ impl PianoVoice {
         let top = (0.45 * sr as f64).min(18_000.0);
         let sigma0 = LN_1000 as f64 / (m.sustain_t60(key) * ctx.sustain) as f64;
         let couple = spec.impedance * 2.0 * f1 * ctx.coupling as f64;
+        let hf_loss = m.hf_loss_at(key) as f64;
         let modal_mass = spec.modal_mass();
         let pol = m.polarization as f64;
         let mut d = [C64::default(); 3];
@@ -863,7 +864,7 @@ impl PianoVoice {
             }
             let w = 2.0 * std::f64::consts::PI * f;
             let khz = f * 1e-3;
-            let sigma = sigma0 + m.hf_loss as f64 * khz * khz;
+            let sigma = sigma0 + hf_loss * khz * khz;
             for (s, dd) in d[..strings].iter_mut().enumerate() {
                 let ratio = (cents[s] as f64 / 1200.0).exp2();
                 *dd = C64::new(-sigma, w * ratio);
@@ -1141,7 +1142,7 @@ impl Sympathetic {
                     break;
                 }
                 let w = 2.0 * std::f64::consts::PI * f;
-                let sigma = sigma0 + model.hf_loss as f64 * (f * 1e-3).powi(2);
+                let sigma = sigma0 + model.hf_loss_at(k) as f64 * (f * 1e-3).powi(2);
                 let y = board
                     .admittance(k as f64, f)
                     .scale(couple * model.coupling_at(k, f as f32) as f64);

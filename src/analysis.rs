@@ -833,7 +833,8 @@ pub fn fit_model(base: &PianoModel, name: &str, notes: &[NoteFit]) -> PianoModel
     // beating note is too rough to start from (calibrate sets it)
     let med = |f: &dyn Fn(&NoteFit) -> Option<f32>| median(notes.iter().filter_map(f).collect());
     let within = |v: f32, base: f32, by: f32| v.clamp(base / by, base * by);
-    if let Some(v) = med(&|n| Some(n.hf_loss)) {
+    // each note's reading, as the loss it implies at middle C
+    if let Some(v) = med(&|n| Some(n.hf_loss * base.hf_loss / base.hf_loss_at(n.key).max(1e-9))) {
         // real pianos vary a lot here: let the measurement through
         m.hf_loss = v.clamp(base.hf_loss / 8.0, base.hf_loss * 3.0);
     }
