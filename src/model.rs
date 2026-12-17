@@ -89,13 +89,15 @@ pub struct PianoModel {
     pub strike: f32,
     /// Middle C's hammer mass (g).
     pub hammer_mass_c4: f32,
-    /// Middle C's felt stiffness K (in N/mᵖ) and how log10 K changes per
-    /// octave below and above.
+    /// Middle C's felt stiffness K (in N/mᵖ, with p = 2.5) and how log10 of
+    /// the force for a 1 mm squeeze changes per octave below and above.
     pub hammer_k_c4: f32,
     pub hammer_k_slope_bass: f32,
     pub hammer_k_slope_treble: f32,
-    /// How fast the felt's exponent p rises per octave (2.5 at middle C).
+    /// How fast the felt's exponent p changes per octave below and above
+    /// middle C (2.5 there). A higher p makes loud blows brighten more.
     pub hammer_p_slope: f32,
+    pub hammer_p_slope_treble: f32,
     /// Felt hysteresis (s).
     pub hammer_hysteresis: f32,
     /// Voicing: multiplies every hammer's stiffness.
@@ -291,9 +293,10 @@ pub fn concert_grand() -> PianoModel {
         strike: 0.118,
         hammer_mass_c4: 8.7,
         hammer_k_c4: 4.5e9,
-        hammer_k_slope_bass: 0.4,
-        hammer_k_slope_treble: 0.36,
+        hammer_k_slope_bass: -0.05,
+        hammer_k_slope_treble: -0.09,
         hammer_p_slope: 0.15,
+        hammer_p_slope_treble: 0.15,
         hammer_hysteresis: 2.0e-4,
         hammer_hardness: 0.3,
         speed_min: 0.35,
@@ -334,7 +337,10 @@ pub fn studio_grand() -> PianoModel {
         unison_cents: 0.5,
         strike: 0.112,
         hammer_hardness: 0.75,
+        hammer_k_slope_bass: 0.01,
+        hammer_k_slope_treble: -0.03,
         hammer_p_slope: 0.13,
+        hammer_p_slope_treble: 0.13,
         knock: 0.9,
         key_spread: 0.7,
         level_db: -1.0,
@@ -487,7 +493,7 @@ pub fn built_in() -> Vec<PianoModel> {
 
 // ----------------------------------------------------------------- files
 
-const MAGIC: &str = "ichos-piano 2";
+const MAGIC: &str = "ichos-piano 3";
 
 impl PianoModel {
     /// Every number, by name, for saving and loading.
@@ -522,6 +528,7 @@ impl PianoModel {
             ("hammer_k_slope_bass", &mut self.hammer_k_slope_bass),
             ("hammer_k_slope_treble", &mut self.hammer_k_slope_treble),
             ("hammer_p_slope", &mut self.hammer_p_slope),
+            ("hammer_p_slope_treble", &mut self.hammer_p_slope_treble),
             ("hammer_hysteresis", &mut self.hammer_hysteresis),
             ("hammer_hardness", &mut self.hammer_hardness),
             ("speed_min", &mut self.speed_min),
@@ -575,10 +582,11 @@ impl PianoModel {
     /// keep what still applies: tuning, stiffness, strike, timbre and knock.
     pub fn parse(text: &str) -> Result<Self, String> {
         let mut lines = text.lines();
-        match lines.next().map(str::trim) {
-            Some(MAGIC) | Some("ichos-piano 1") => {}
+        let older = match lines.next().map(str::trim) {
+            Some(MAGIC) => false,
+            Some("ichos-piano 1") | Some("ichos-piano 2") => true,
             _ => return Err("not an Ichos piano file".into()),
-        }
+        };
         let mut model = concert_grand();
         model.name = "Custom Piano".into();
         let (mut knock_rate, mut knock_key, mut knock) = (0u32, 60.0f32, Vec::new());
@@ -626,6 +634,12 @@ impl PianoModel {
                     }
                 }
             }
+        }
+        if older {
+            // these files predate the settings below: keep how they sounded
+            model.hammer_p_slope_treble = model.hammer_p_slope;
+            model.hammer_k_slope_bass -= 3.0 * model.hammer_p_slope;
+            model.hammer_k_slope_treble -= 3.0 * model.hammer_p_slope;
         }
         if knock_rate > 0 && !knock.is_empty() {
             model.knock_sample = Some(Arc::new(KnockSample {
@@ -694,6 +708,16 @@ mod tests {
         }));
         let back = PianoModel::parse(&m.to_text()).unwrap();
         assert_eq!(back, m);
+    }
+
+    #[test]
+    fn older_files_keep_their_hammers() {
+        // version 2 tied the felt's stiffness to its exponent
+        let old = "ichos-piano 2\nhammer_k_slope_bass = 0.4\nhammer_k_slope_treble = 0.36\nhammer_p_slope = 0.15\n";
+        let m = PianoModel::parse(old).unwrap();
+        assert_eq!(m.hammer_p_slope_treble, 0.15);
+        assert!((m.hammer_k_slope_bass + 0.05).abs() < 1e-6);
+        assert!((m.hammer_k_slope_treble + 0.09).abs() < 1e-6);
     }
 
     #[test]

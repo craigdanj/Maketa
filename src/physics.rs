@@ -163,7 +163,12 @@ impl HammerSpec {
     pub fn new(m: &PianoModel, key: f64, hardness: f64) -> Self {
         let oct = (key - 60.0) / 12.0;
         let mass = (m.hammer_mass_c4 as f64 * 1e-3 * (1.0 - 0.075 * oct)).max(0.004);
-        let p = (2.5 + oct * m.hammer_p_slope as f64).clamp(2.0, 3.6);
+        let p_slope = if oct < 0.0 {
+            m.hammer_p_slope
+        } else {
+            m.hammer_p_slope_treble
+        };
+        let p = (2.5 + oct * p_slope as f64).clamp(2.0, 3.6);
         // K's unit depends on p: keep the force for a 1 mm squeeze in line
         // with the measured hammers as p changes
         let slope = if oct < 0.0 {
@@ -171,7 +176,9 @@ impl HammerSpec {
         } else {
             m.hammer_k_slope_treble
         };
-        let log_k = (m.hammer_k_c4 as f64).log10() + oct * slope as f64;
+        // F = K·δᵖ with δ in metres: rescale K with p so a 1 mm squeeze
+        // pushes back the same however p changes
+        let log_k = (m.hammer_k_c4 as f64).log10() + oct * slope as f64 + 3.0 * (p - 2.5);
         let k = 10f64.powf(log_k) * hardness;
         Self {
             mass,
