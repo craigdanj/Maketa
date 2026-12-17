@@ -295,3 +295,37 @@ fn polyphony_cpu_load() {
         p.active_modes()
     );
 }
+
+#[test]
+fn keys_are_evenly_voiced() {
+    // one piano, many keys: render once so the soundboards are built once
+    let mut p = dry();
+    p.params().resonance.set_plain(0.0);
+    let keys: Vec<u8> = (30..=100).step_by(7).collect();
+    let gap = 14_400u32;
+    let events: Vec<Event> = keys
+        .iter()
+        .enumerate()
+        .flat_map(|(i, &k)| {
+            let t = i as u32 * gap;
+            [note_on(t, k, 0.6), note_off(t + 12_000, k)]
+        })
+        .collect();
+    let out = render(&mut p, SR, 256, keys.len() * gap as usize, &events);
+    let levels: Vec<f32> = (0..keys.len())
+        .map(|i| {
+            let s = i * gap as usize + 240;
+            let e = rms(&out[0][s..s + 9_600]) + rms(&out[1][s..s + 9_600]);
+            20.0 * e.log10()
+        })
+        .collect();
+    let mut sorted = levels.clone();
+    sorted.sort_by(f32::total_cmp);
+    let median = sorted[sorted.len() / 2];
+    for (k, l) in keys.iter().zip(&levels) {
+        assert!(
+            (l - median).abs() < 5.0,
+            "key {k} at {l:.1} dB, median {median:.1}: {levels:?}"
+        );
+    }
+}

@@ -6,7 +6,7 @@
 //! its shape has at that zone, radiates according to its frequency, and
 //! reaches the two microphones with its own strength and phase.
 
-use crate::engine::{Rng, ZONE_KEYS, ZONES, bridge_force};
+use crate::engine::{Rng, ZONE_KEYS, ZONES, bridge_force, zone_weights};
 use crate::model::{LN_1000, PianoModel};
 use crate::physics::{Board, bridge_position};
 use ichos::dsp::{Complex32, Convolver, Fft};
@@ -37,11 +37,13 @@ impl Body {
     /// while (tens of milliseconds): off the audio thread.
     pub fn build(model: &PianoModel, sample_rate: f32) -> Result<Self, String> {
         let board = Board::new(model);
-        let voicing = voicing(model, &board, sample_rate);
+        let irs: Vec<[Vec<f32>; 2]> = (0..ZONES)
+            .map(|z| radiation_ir(model, &board, z, sample_rate))
+            .collect();
+        let voicing = voicing(model, &board, &irs, sample_rate);
         let mut zones = Vec::with_capacity(ZONES);
-        for z in 0..ZONES {
-            let ir = radiation_ir(model, &board, z, sample_rate);
-            zones.push(Convolver::new(&ir).map_err(|e| format!("soundboard: {e:?}"))?);
+        for ir in &irs {
+            zones.push(Convolver::new(ir).map_err(|e| format!("soundboard: {e:?}"))?);
         }
         let zones: [Convolver; ZONES] = zones.try_into().map_err(|_| "zones".to_string())?;
         Ok(Self {
@@ -138,34 +140,61 @@ pub fn radiation_ir(
 }
 
 /// Per-key gains that make every key about as loud as middle C at a
-/// mezzo-forte: a technician's voicing. Measured by playing every fourth key
-/// on the bare engine; the bass keeps a little of its natural fullness.
-pub fn voicing(model: &PianoModel, board: &Board, sample_rate: f32) -> [f32; 128] {
-    let frames = (0.15 * sample_rate) as usize;
-    let skip = (0.01 * sample_rate) as usize;
-    let fr = model.board.radiation_hz.max(20.0);
+/// mezzo-forte: a technician's voicing. Measured by playing every key
+/// on the bare engine and through the soundboard's own sound at the
+/// microphones (`irs`, one stereo response per zone), so a key that lands
+/// on a quiet stretch of the board is brought up like any other. The bass
+/// keeps a little of its natural fullness.
+pub fn voicing(
+    model: &PianoModel,
+    board: &Board,
+    irs: &[[Vec<f32>; 2]],
+    sample_rate: f32,
+) -> [f32; 128] {
+    const N: usize = 32_768;
+    let frames = ((0.2 * sample_rate) as usize).min(N / 3);
+    let skip = (0.005 * sample_rate) as usize;
+    let spectrum = |x: &[f32]| {
+        let mut buf = vec![Complex32::default(); N];
+        for (b, s) in buf.iter_mut().zip(x) {
+            b.re = *s;
+        }
+        let mut fft = Fft::new(N).expect("valid size");
+        fft.forward(&mut buf).expect("right length");
+        buf
+    };
+    // the board's sound per zone and microphone, cut to fit the transform
+    let keep = N - frames;
+    let heard: Vec<[Vec<Complex32>; 2]> = irs
+        .iter()
+        .map(|[l, r]| {
+            [
+                spectrum(&l[..l.len().min(keep)]),
+                spectrum(&r[..r.len().min(keep)]),
+            ]
+        })
+        .collect();
     let loudness = |key: u8| {
         let x = bridge_force(model, board, key, 0.6, sample_rate, frames);
-        // the board radiates little below its radiation corner: a 2nd-order high-pass
-        let w = (PI * fr / sample_rate).tan();
-        let k = 1.0 / (1.0 + std::f32::consts::SQRT_2 * w + w * w);
-        let (mut x1, mut x2, mut y1, mut y2) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
-        let mut e = 0.0;
-        for (i, &s) in x.iter().enumerate() {
-            let y = k * (s - 2.0 * x1 + x2)
-                - 2.0 * (w * w - 1.0) * k * y1
-                - (1.0 - std::f32::consts::SQRT_2 * w + w * w) * k * y2;
-            x2 = x1;
-            x1 = s;
-            y2 = y1;
-            y1 = y;
-            if i >= skip {
-                e += y * y;
+        let mut x = x;
+        x[..skip.min(frames)].iter_mut().for_each(|s| *s = 0.0);
+        let f = spectrum(&x);
+        let w = zone_weights(key as f32);
+        let mut e = 0.0f32;
+        for ch in 0..2 {
+            for (i, fi) in f.iter().enumerate().take(N / 2) {
+                let mut h = Complex32::default();
+                for (z, zone) in heard.iter().enumerate() {
+                    h += zone[ch][i] * w[z];
+                }
+                e += (*fi * h).norm_sqr();
             }
         }
-        (e / (frames - skip) as f32).sqrt().max(1e-12)
+        e.sqrt().max(1e-20)
     };
-    let keys: Vec<u8> = (21..=108).step_by(4).chain([108]).collect();
+    // neighbouring keys can land on very different stretches of the board,
+    // so every key is measured
+    let keys: Vec<u8> = (21..=108).collect();
     let levels: Vec<(f32, f32)> = keys.iter().map(|&k| (k as f32, loudness(k).ln())).collect();
     let at = |k: f32| {
         let i = levels
@@ -184,7 +213,7 @@ pub fn voicing(model: &PianoModel, board: &Board, sample_rate: f32) -> [f32; 128
         let level = at(k);
         // keep half a dB per octave of the bass's natural weight
         let tilt = -(k - 60.0) / 12.0 * 0.5 / 20.0 * std::f32::consts::LN_10;
-        *g = (reference - level + tilt).exp().clamp(0.05, 8.0);
+        *g = (reference - level + tilt).exp().clamp(0.03, 30.0);
     }
     gains
 }
@@ -242,7 +271,10 @@ mod tests {
     fn voicing_evens_out_the_keyboard() {
         let m = model::concert_grand();
         let board = Board::new(&m);
-        let v = voicing(&m, &board, 48_000.0);
+        let irs: Vec<_> = (0..ZONES)
+            .map(|z| radiation_ir(&m, &board, z, 48_000.0))
+            .collect();
+        let v = voicing(&m, &board, &irs, 48_000.0);
         assert!((v[60] - 1.0).abs() < 0.05);
         assert!(v.iter().all(|g| g.is_finite() && *g > 0.0));
     }
