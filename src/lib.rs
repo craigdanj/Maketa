@@ -484,15 +484,28 @@ impl Plugin for IchosPiano {
         if !(1..=2).contains(&config.output_channels) {
             return false;
         }
+        let rebuild = self.bodies.is_empty() || self.sample_rate != config.sample_rate;
         self.sample_rate = config.sample_rate;
         let sr = config.sample_rate as f32;
         self.voices.set_sample_rate(config.sample_rate);
         self.gain.set_sample_rate(config.sample_rate);
-        self.bodies = self
-            .models
-            .iter()
-            .map(|m| Body::build(m, sr).expect("built-in pianos build"))
-            .collect();
+        if rebuild {
+            // each piano's soundboard takes a moment: build them side by side
+            self.bodies = std::thread::scope(|scope| {
+                let jobs: Vec<_> = self
+                    .models
+                    .iter()
+                    .map(|m| scope.spawn(move || Body::build(m, sr)))
+                    .collect();
+                jobs.into_iter()
+                    .map(|j| {
+                        j.join()
+                            .expect("soundboard thread")
+                            .expect("built-in pianos build")
+                    })
+                    .collect()
+            });
+        }
         self.reverb.prepare(config.sample_rate, 2);
         self.sympathetic.prepare(config.sample_rate);
         self.mics.prepare(config.sample_rate);
@@ -510,7 +523,7 @@ impl Plugin for IchosPiano {
         let rate = config.sample_rate.round() as u32;
         self.shared.sample_rate.store(rate, Ordering::Release);
         // a fitted piano was made for the old rate: make it again
-        if let Some(old) = self.custom.take() {
+        if rebuild && let Some(old) = self.custom.take() {
             self.custom = LoadedPiano::new(old.model, rate).ok();
         }
         let _ = self.receiver.try_recv();

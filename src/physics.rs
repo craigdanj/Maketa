@@ -369,6 +369,9 @@ impl Board {
         let top = 14_000.0f64;
         let count = (b.modes as usize).max(16);
         let low = b.low_hz as f64;
+        // more modes share the same board: each carries less of it, so the
+        // bridge's average admittance doesn't depend on how many there are
+        let share = count as f64 / 520.0;
         let mut modes = Vec::with_capacity(count);
         for i in 0..count {
             let hz = if i < 10 {
@@ -383,7 +386,7 @@ impl Board {
             let order = (hz / low).sqrt();
             modes.push(BoardMode {
                 hz,
-                mass: b.mass as f64 * (0.12 + 0.2 * rng.uniform() as f64),
+                mass: b.mass as f64 * share * (0.12 + 0.2 * rng.uniform() as f64),
                 sigma: PI * hz / q.max(4.0),
                 a: rng.uniform() as f64,
                 b: order * b.size as f64 * (0.6 + 0.8 * rng.uniform() as f64),

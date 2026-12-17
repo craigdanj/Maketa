@@ -311,7 +311,7 @@ pub fn concert_grand() -> PianoModel {
         level_db: 0.0,
         board: BoardSpec {
             seed: 9.0,
-            modes: 520.0,
+            modes: 1500.0,
             low_hz: 48.0,
             mass: 12.0,
             q: 35.0,
@@ -346,7 +346,7 @@ pub fn studio_grand() -> PianoModel {
         level_db: -1.0,
         board: BoardSpec {
             seed: 23.0,
-            modes: 470.0,
+            modes: 1350.0,
             low_hz: 55.0,
             mass: 10.0,
             q: 30.0,
@@ -377,7 +377,7 @@ pub fn vienna_grand() -> PianoModel {
         level_db: 0.5,
         board: BoardSpec {
             seed: 41.0,
-            modes: 560.0,
+            modes: 1600.0,
             low_hz: 42.0,
             mass: 13.5,
             q: 40.0,
@@ -423,7 +423,7 @@ pub fn upright() -> PianoModel {
         level_db: 0.5,
         board: BoardSpec {
             seed: 77.0,
-            modes: 380.0,
+            modes: 1100.0,
             low_hz: 75.0,
             mass: 7.0,
             q: 28.0,
@@ -450,7 +450,7 @@ pub fn felt_piano() -> PianoModel {
         release_noise: 1.6,
         pedal_noise: 1.5,
         key_spread: 0.65,
-        level_db: 2.0,
+        level_db: -3.0,
         board: BoardSpec {
             seed: 101.0,
             q: 24.0,

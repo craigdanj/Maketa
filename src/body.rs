@@ -12,6 +12,10 @@ use crate::physics::{Board, bridge_position};
 use ichos::dsp::{Complex32, Convolver, Fft};
 use std::f32::consts::{PI, TAU};
 
+/// Middle C's loudness at mezzo-forte that every piano is voiced to (the
+/// natural log of [`voicing`]'s measure).
+const MIDDLE_C_LEVEL: f32 = 10.5;
+
 /// Length of the board's impulse responses (s).
 const IR_SECONDS: f32 = 0.45;
 
@@ -206,7 +210,9 @@ pub fn voicing(
         let t = ((k - a.0) / (b.0 - a.0)).clamp(0.0, 1.0);
         a.1 + (b.1 - a.1) * t
     };
-    let reference = at(60.0);
+    // every piano plays middle C equally loud (the Concert Grand's level);
+    // `level_db` then sets each one's own loudness
+    let reference = MIDDLE_C_LEVEL;
     let mut gains = [1.0f32; 128];
     for (key, g) in gains.iter_mut().enumerate() {
         let k = (key as f32).clamp(21.0, 108.0);
@@ -275,7 +281,7 @@ mod tests {
             .map(|z| radiation_ir(&m, &board, z, 48_000.0))
             .collect();
         let v = voicing(&m, &board, &irs, 48_000.0);
-        assert!((v[60] - 1.0).abs() < 0.05);
+        assert!((v[60] - 1.0).abs() < 0.1, "{}", v[60]);
         assert!(v.iter().all(|g| g.is_finite() && *g > 0.0));
     }
 }
