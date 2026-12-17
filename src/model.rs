@@ -125,8 +125,11 @@ pub struct PianoModel {
     /// Level of the other strings ringing in sympathy.
     pub resonance: f32,
     /// How freely the duplex (the short, undamped lengths of treble wire
-    /// beyond the bridge) rings along, and the lowest key that has one.
+    /// beyond the bridge) rings along in the treble (from C4 up) and below
+    /// it, where it's usually partly muted with cloth, and the lowest key
+    /// that has one.
     pub duplex: f32,
+    pub duplex_tenor: f32,
     pub duplex_from: f32,
 
     // ---- sound ----
@@ -242,6 +245,17 @@ impl PianoModel {
         self.hf_loss * (-octaves * self.hf_loss_bass).exp2()
     }
 
+    /// How freely `key`'s duplex rings (0 for none).
+    pub fn duplex_at(&self, key: f32) -> f32 {
+        if key < self.duplex_from {
+            0.0
+        } else if key < DUPLEX_TREBLE {
+            self.duplex_tenor
+        } else {
+            self.duplex
+        }
+    }
+
     /// String–soundboard coupling at `key` for a partial at `hz`.
     pub fn coupling_at(&self, key: f32, hz: f32) -> f32 {
         let octaves = ((60.0 - key) / 12.0).max(0.0);
@@ -335,6 +349,7 @@ pub fn concert_grand() -> PianoModel {
         pedal_noise: 0.5,
         resonance: 1.0,
         duplex: 1.0,
+        duplex_tenor: 0.2,
         duplex_from: 46.0,
         key_spread: 0.55,
         level_db: 0.0,
@@ -525,6 +540,9 @@ pub fn built_in() -> Vec<PianoModel> {
 /// Where the bass's extra coupling fades out (Hz).
 const BASS_COUPLING_HZ: f32 = 400.0;
 
+/// Where the treble's duplex (`PianoModel::duplex`) starts.
+pub const DUPLEX_TREBLE: f32 = 64.0;
+
 const MAGIC: &str = "ichos-piano 3";
 
 impl PianoModel {
@@ -574,6 +592,7 @@ impl PianoModel {
             ("pedal_noise", &mut self.pedal_noise),
             ("resonance", &mut self.resonance),
             ("duplex", &mut self.duplex),
+            ("duplex_tenor", &mut self.duplex_tenor),
             ("duplex_from", &mut self.duplex_from),
             ("key_spread", &mut self.key_spread),
             ("level_db", &mut self.level_db),
@@ -679,6 +698,7 @@ impl PianoModel {
             model.coupling_bass = 0.0;
             model.hf_loss_bass = 0.0;
             model.duplex = 0.0;
+            model.duplex_tenor = 0.0;
         }
         if knock_rate > 0 && !knock.is_empty() {
             model.knock_sample = Some(Arc::new(KnockSample {

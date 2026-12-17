@@ -1084,10 +1084,10 @@ const SYM_DRIVE: f32 = 3.0;
 /// Partials per duplex segment.
 const DUPLEX_PARTIALS: usize = 3;
 
-/// Where the treble's fully open duplex starts, and how much of it rings
-/// below that.
-const DUPLEX_TREBLE: f32 = 64.0;
-const DUPLEX_TENOR: f64 = 0.2;
+/// The duplex's own losses: T60 at middle C (s) and loss per kHz² (1/s),
+/// those of the Concert Grand's strings.
+const DUPLEX_T60: f32 = 32.0;
+const DUPLEX_HF_LOSS: f64 = 0.06;
 
 impl Default for Sympathetic {
     fn default() -> Self {
@@ -1186,7 +1186,7 @@ impl Sympathetic {
             // the duplex: the short lengths of the same wire beyond the
             // bridge, left free to ring (no damper reaches them). Each is
             // cut to sound near a harmonic of its string, never exactly.
-            if model.duplex > 0.0 && k >= model.duplex_from {
+            if model.duplex_at(k) > 0.0 {
                 let mut rng = Rng::new(model.board.seed as u32 * 977 + key as u32 * 131 + 3);
                 let harmonic = [3.0, 4.0, 5.0, 6.0][(rng.uniform() * 3.999) as usize];
                 let detune = 1.0 + 0.035 * rng.bipolar() as f64;
@@ -1194,16 +1194,21 @@ impl Sympathetic {
                 let fd = f1 * harmonic * detune;
                 let dmass = spec.mu_core * length / 2.0;
                 let couple = spec.impedance * 2.0 * fd;
-                // below the treble the duplex is usually partly muted with cloth
-                let amount =
-                    model.duplex as f64 * if k < DUPLEX_TREBLE { DUPLEX_TENOR } else { 1.0 };
+                // the duplex's own losses, not the speaking strings': a piano
+                // fitted to a recording can be given very long-ringing strings,
+                // which would leave its duplex ringing far too loud
+                let oct = (k - 60.0) / 12.0;
+                let duplex_t60 = DUPLEX_T60 * (-oct / if oct > 0.0 { 2.0 } else { 6.0 }).exp2();
+                let duplex_sigma0 = LN_1000 as f64 / (duplex_t60 * sustain) as f64;
+                let duplex_hf = DUPLEX_HF_LOSS * oct.min(0.0).exp2() as f64;
+                let amount = model.duplex_at(k) as f64;
                 for n in 1..=DUPLEX_PARTIALS {
                     let f = fd * n as f64;
                     if f > 0.45 * sr as f64 || f > 12_000.0 {
                         break;
                     }
                     let w = 2.0 * std::f64::consts::PI * f;
-                    let sigma = sigma0 + model.hf_loss_at(k) as f64 * (f * 1e-3).powi(2);
+                    let sigma = duplex_sigma0 + duplex_hf * (f * 1e-3).powi(2);
                     let y = board.admittance(k as f64, f).scale(couple);
                     let bridge = spec.tension * n as f64 * std::f64::consts::PI / length;
                     let inj = amount * bridge * bridge / (dmass * w) / sr as f64;
