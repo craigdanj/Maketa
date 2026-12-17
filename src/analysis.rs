@@ -38,6 +38,8 @@ pub struct PartialFit {
     pub freq: f32,
     /// Amplitude at the onset (prompt + aftersound).
     pub amp: f32,
+    /// Mean amplitude 20-100 ms in: the attack as it's heard.
+    pub early: f32,
     /// Decay rates (1/s), if the partial lasted long enough to measure.
     pub sigma_prompt: Option<f32>,
     pub sigma_after: Option<f32>,
@@ -581,6 +583,19 @@ pub fn analyse_note(
             .unwrap_or(0.0)
             .max(1e-7);
         let (amp, decay) = fit_decay(&times, &amps, floor, smooth);
+        let early = {
+            let v: Vec<f32> = times
+                .iter()
+                .zip(&amps)
+                .filter(|(t, _)| (0.02..=0.1).contains(*t))
+                .map(|(_, a)| *a)
+                .collect();
+            if v.is_empty() {
+                amps[0]
+            } else {
+                v.iter().sum::<f32>() / v.len() as f32
+            }
+        };
         if shape_count < 12 && amp > floor * 30.0 {
             if shape.is_empty() {
                 shape = vec![0.0; amps.len()];
@@ -607,6 +622,7 @@ pub fn analyse_note(
             n,
             freq: f,
             amp,
+            early,
             sigma_prompt,
             sigma_after,
             aftersound,
@@ -1013,15 +1029,36 @@ fn calibrate(m: &mut PianoModel, base: &PianoModel, notes: &[NoteFit]) {
     let Ok(mut body) = Body::build(m, sr as f32) else {
         return;
     };
-    // brightness: energy-weighted mean frequency of the partials at the start
-    let bright = |n: &NoteFit| {
-        let (mut fe, mut e) = (0.0f64, 0.0f64);
-        for p in &n.partials {
-            let a2 = (p.amp as f64).powi(2);
-            fe += p.freq as f64 * a2;
-            e += a2;
+    // brightness: how much the partials' attack levels in `a` exceed those
+    // in `b`, per octave of partial number (dB/oct), over the partials both
+    // have. An energy-weighted mean frequency hardly sees the upper
+    // partials, so it left fitted pianos with too soft a hammer.
+    let brighter_by = |a: &NoteFit, b: &NoteFit| {
+        // the partials that are heard: within 40 dB of the strongest
+        let top = a.partials.iter().map(|p| p.early).fold(0.0f32, f32::max);
+        // weighted by how loud each is in the recording: the strongest
+        // partials set how bright a note sounds
+        let pts: Vec<(f64, f64, f64)> = a
+            .partials
+            .iter()
+            .filter(|p| p.early > top * 0.01 && p.n <= 24)
+            .filter_map(|p| {
+                let q = b.partials.iter().find(|q| q.n == p.n)?;
+                let d = 20.0 * (p.early.max(1e-12) / q.early.max(1e-12)).log10();
+                Some(((p.n as f64).log2(), d as f64, (p.early / top) as f64))
+            })
+            .collect();
+        if pts.len() < 3 {
+            return None;
         }
-        (fe / e.max(1e-30)) as f32 / n.f1.max(1.0)
+        let w: f64 = pts.iter().map(|p| p.2).sum();
+        let (mx, my) = (
+            pts.iter().map(|p| p.0 * p.2).sum::<f64>() / w,
+            pts.iter().map(|p| p.1 * p.2).sum::<f64>() / w,
+        );
+        let sxy: f64 = pts.iter().map(|p| p.2 * (p.0 - mx) * (p.1 - my)).sum();
+        let sxx: f64 = pts.iter().map(|p| p.2 * (p.0 - mx).powi(2)).sum();
+        (sxx > 1e-9).then(|| (sxy / sxx) as f32)
     };
     let play = |m: &PianoModel, body: &mut Body, n: &NoteFit| {
         let x = render_note(m, body, n.key, n.velocity, sr, n.seconds.clamp(1.5, 10.0));
@@ -1047,8 +1084,8 @@ fn calibrate(m: &mut PianoModel, base: &PianoModel, notes: &[NoteFit]) {
             if (r[0] - p[0]).is_finite() {
                 early.push(r[0] - p[0]);
             }
-            if n.partials.len() >= 6 && e.partials.len() >= 6 {
-                brighter.push(bright(n) / bright(&e));
+            if let Some(d) = brighter_by(n, &e) {
+                brighter.push(((n.key - 60.0) / 12.0, d));
             }
         }
         // sustain by key: a level at middle C plus a slope each side, so the
@@ -1074,10 +1111,22 @@ fn calibrate(m: &mut PianoModel, base: &PianoModel, notes: &[NoteFit]) {
             m.coupling = (m.coupling * (-0.5 * d.clamp(-10.0, 10.0) / 10.0).exp2())
                 .clamp(base.coupling / 6.0, (base.coupling * 4.0).min(4.0));
         }
-        if let Some(r) = median(brighter) {
-            // brightness grows roughly as K^(1/3.5); half a step
-            m.hammer_hardness = (m.hammer_hardness * r.clamp(0.7, 1.4).powf(1.75))
+        if !brighter.is_empty() {
+            // a harder hammer tilts the partials up: about 3 dB per octave
+            // for each doubling of its stiffness. Fitted like the sustain,
+            // as a level at middle C and a slope each side (a damped step),
+            // since one piano's bass can be voiced softer and its treble
+            // harder than another's.
+            let pts: Vec<(f32, f32)> = brighter
+                .iter()
+                .map(|&(x, d)| (x, (0.5 * d / 3.0).clamp(-0.5, 0.5)))
+                .collect();
+            let (a, bass, treble) = piecewise_fit(&pts);
+            m.hammer_hardness = (m.hammer_hardness * a.exp2())
                 .clamp(base.hammer_hardness / 40.0, base.hammer_hardness * 40.0);
+            let log2 = std::f32::consts::LOG10_2;
+            m.hammer_k_slope_bass = (m.hammer_k_slope_bass + log2 * bass).clamp(-1.0, 1.5);
+            m.hammer_k_slope_treble = (m.hammer_k_slope_treble + log2 * treble).clamp(-1.0, 1.5);
         }
     }
     // timbre: what's left between each recorded partial and the piano's,
