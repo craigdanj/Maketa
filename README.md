@@ -23,15 +23,18 @@ samples: every note is simulated from a physical description of the piano.
   oscillator at the stiff string's frequency.
 - **Hammers** are felt that stiffens as it's squeezed (F = K·δᵖ, with
   hysteresis), simulated sample by sample against the strings' actual
-  motion while they touch. Loudness, brightness and the shape of the attack
+  motion while they touch. K sets how hard the felt is and p how much harder
+  it gets when struck hard, separately in the bass and the treble. Loudness, brightness and the shape of the attack
   all follow from how hard the key is struck.
 - **Coupled unisons.** The 2–3 strings of a note pull on each other
   through the bridge. Moving together they lose energy to the soundboard
   quickly (the prompt sound); out of step they ring on (the aftersound).
   Their beating follows from the unison tuning.
-- **Soundboard.** Hundreds of board modes set, for every partial of every
-  key, how much energy it loses at the bridge (so each partial decays at its
-  own rate), and how the sound radiates.
+- **Soundboard.** Over a thousand board modes set, for every partial of
+  every key, how much energy it loses at the bridge (so each partial decays
+  at its own rate), and how the sound radiates. The bass bridge couples more
+  strongly at low frequencies, so bass notes lose their body quickly while
+  their wound strings keep the upper partials ringing.
 - **Longitudinal force.** Strings stretch as they swing; that extra tension
   pulls on the bridge too, giving loud bass notes their metallic edge.
 - **Sympathetic resonance.** All 88 keys' strings are driven by the
@@ -43,8 +46,9 @@ samples: every note is simulated from a physical description of the piano.
   - Soft pedal (CC 67): the hammers strike one string fewer, with softer felt.
 - **Microphones**: close (inside the lid), player, classical (out front) or
   hall, each with its own tone, width, reflections and amount of room.
-- **Voicing.** Each piano is levelled key by key, and the six pianos are
-  voiced against recordings of real grands.
+- **Voicing.** Every key is levelled as it's heard through the soundboard
+  and microphones, and the six pianos are voiced against recordings of real
+  grands.
 
 ## Build
 
