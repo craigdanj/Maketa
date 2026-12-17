@@ -108,6 +108,11 @@ pub struct PianoModel {
     pub hammer_p_slope_treble: f32,
     /// Felt hysteresis (s).
     pub hammer_hysteresis: f32,
+    /// How the felt's own give smooths the blow the strings feel: the
+    /// corner (Hz) of a gentle low-pass at C6, an octave higher for each
+    /// octave away from it (0 for none). Without it treble notes buzz with upper
+    /// partials real ones don't have.
+    pub felt_hz: f32,
     /// Voicing: multiplies every hammer's stiffness.
     pub hammer_hardness: f32,
     /// Hammer speeds of the softest and hardest blows (m/s).
@@ -245,6 +250,16 @@ impl PianoModel {
         self.hf_loss * (-octaves * self.hf_loss_bass).exp2()
     }
 
+    /// The felt low-pass corner for `key` (Hz; 0 for none).
+    pub fn felt_hz_at(&self, key: f32) -> f32 {
+        if self.felt_hz <= 0.0 {
+            return 0.0;
+        }
+        // above C6 it rises with the pitch again: the top notes' few
+        // partials would otherwise lose their fundamental too
+        self.felt_hz * ((84.0 - key).abs() / 12.0).exp2()
+    }
+
     /// How freely `key`'s duplex rings (0 for none).
     pub fn duplex_at(&self, key: f32) -> f32 {
         if key < self.duplex_from {
@@ -339,6 +354,7 @@ pub fn concert_grand() -> PianoModel {
         hammer_p_slope: 0.15,
         hammer_p_slope_treble: -0.15,
         hammer_hysteresis: 2.0e-4,
+        felt_hz: 2500.0,
         hammer_hardness: 0.3,
         speed_min: 0.35,
         speed_max: 5.0,
@@ -582,6 +598,7 @@ impl PianoModel {
             ("hammer_p_slope", &mut self.hammer_p_slope),
             ("hammer_p_slope_treble", &mut self.hammer_p_slope_treble),
             ("hammer_hysteresis", &mut self.hammer_hysteresis),
+            ("felt_hz", &mut self.felt_hz),
             ("hammer_hardness", &mut self.hammer_hardness),
             ("speed_min", &mut self.speed_min),
             ("speed_max", &mut self.speed_max),
@@ -699,6 +716,7 @@ impl PianoModel {
             model.hf_loss_bass = 0.0;
             model.duplex = 0.0;
             model.duplex_tenor = 0.0;
+            model.felt_hz = 0.0;
         }
         if knock_rate > 0 && !knock.is_empty() {
             model.knock_sample = Some(Arc::new(KnockSample {

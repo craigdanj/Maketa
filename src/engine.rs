@@ -855,6 +855,7 @@ impl PianoVoice {
         let modal_mass = spec.modal_mass();
         let pol = m.polarization as f64;
         let mut d = [C64::default(); 3];
+        let felt_hz = m.felt_hz_at(key) as f64;
 
         for n in 1..=MAX_PARTIALS {
             let nf = n as f64;
@@ -878,7 +879,14 @@ impl PianoVoice {
                 * if n % 2 == 1 { 1.0 } else { -1.0 }
                 * 10f64.powf(m.timbre_at(key, f as f32) as f64 / 20.0);
             // a force F shared by the struck strings, for one sample
-            let unit = shape / (modal_mass * n_struck * w) / sr as f64;
+            // the felt's own give smooths the blow the strings feel: a
+            // gentle low-pass, lower up the treble
+            let felt = if felt_hz > 0.0 {
+                1.0 / (1.0 + (f / felt_hz).powi(2)).powi(2)
+            } else {
+                1.0
+            };
+            let unit = felt * shape / (modal_mass * n_struck * w) / sr as f64;
             let (modes, count) = coupled_modes(&d[..strings], y, &struck[..strings]);
             for mode in &modes[..count] {
                 self.bank.push(
@@ -1343,6 +1351,33 @@ mod tests {
         let hf = |x: &[f32]| rms(&x.windows(2).map(|w| w[1] - w[0]).collect::<Vec<_>>()) / rms(x);
         assert!(hf(&hard[..4800]) > 1.3 * hf(&soft[..4800]), "and brighter");
         assert!(rms(&hard[40_000..]) < 0.3 * rms(&hard[..4800]), "it decays");
+    }
+
+    #[test]
+    fn treble_notes_dont_buzz_with_upper_partials() {
+        // a C6's partials fall away steeply, as on real grands
+        let m = model::concert_grand();
+        let board = Board::new(&m);
+        let x = bridge_force(&m, &board, 84, 0.6, 48_000.0, 4_800);
+        let b = m.inharmonicity(84.0) as f64;
+        let level = |n: f64| {
+            // the strongest bin near the partial (DFT over 0.1 s)
+            let f0 = 1046.5 * n * (1.0 + b * n * n).sqrt() / (1.0 + b).sqrt();
+            (-30..=30)
+                .map(|i| {
+                    let f = f0 + i as f64;
+                    let (mut re, mut im) = (0.0f64, 0.0f64);
+                    for (t, v) in x.iter().enumerate() {
+                        let ph = std::f64::consts::TAU * f * t as f64 / 48_000.0;
+                        re += *v as f64 * ph.cos();
+                        im += *v as f64 * ph.sin();
+                    }
+                    (re * re + im * im).sqrt()
+                })
+                .fold(0.0, f64::max)
+        };
+        let db = 20.0 * (level(4.0) / level(1.0)).log10();
+        assert!(db < -25.0, "4th partial only {db:.1} dB below the 1st");
     }
 
     /// Energy the free strings give back after a burst of `key` played elsewhere.
