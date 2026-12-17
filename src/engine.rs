@@ -1063,11 +1063,23 @@ pub struct Sympathetic {
     sample_rate: f32,
     /// Bridge admittance used to turn force into bridge velocity.
     y_mean: f32,
+    /// Leak of the bridge-displacement integral: below the board's lowest
+    /// mode it is stiff, so its motion stops growing as the pitch falls.
+    xi_leak: f32,
     built_for: (f32, f32, f32, usize),
 }
 
 /// Partials per sympathetic string.
 const SYM_PARTIALS: usize = 12;
+
+/// How strongly the bridge's motion drives the other strings (not the
+/// duplex, which was measured against recordings on its own). The
+/// admittance used here is the strings' coupling figure, which keeps notes'
+/// decays right but undersells how far the bridge actually moves: at 1 a
+/// held middle C with the pedal down rang only 0.2 dB louder after a second
+/// than without it. At 3 it rings about 6 dB louder, as on a real grand,
+/// and the damped strings colour a dry note by about a decibel.
+const SYM_DRIVE: f32 = 3.0;
 
 /// Partials per duplex segment.
 const DUPLEX_PARTIALS: usize = 3;
@@ -1087,6 +1099,7 @@ impl Default for Sympathetic {
             xi: 0.0,
             sample_rate: 48_000.0,
             y_mean: 1e-3,
+            xi_leak: 0.9995,
             built_for: (0.0, 0.0, 0.0, usize::MAX),
         }
     }
@@ -1159,7 +1172,7 @@ impl Sympathetic {
                 // moving the string's end drives each mode through the same
                 // coupling it pulls on the bridge with (reciprocity); the
                 // state holds the bridge force, so the drive is bridge²
-                let inj = bridge * bridge / (mass * w) / sr as f64;
+                let inj = SYM_DRIVE as f64 * bridge * bridge / (mass * w) / sr as f64;
                 bank.push(
                     C64::new(-sigma, w) - y,
                     sr,
@@ -1210,6 +1223,7 @@ impl Sympathetic {
         }
         self.damper = [-1.0; 128];
         self.y_mean = (board.admittance(60.0, 500.0).abs() as f32).max(1e-4);
+        self.xi_leak = (-TAU * model.board.low_hz / self.sample_rate).exp();
     }
 
     /// Sets each key's damper from `engage(key)`: 0 lifted, 1 down, and 2
@@ -1251,7 +1265,7 @@ impl Sympathetic {
         let dt = 1.0 / self.sample_rate;
         for (x, &f) in xi[..n].iter_mut().zip(drive) {
             // bridge velocity = force × admittance; displacement its integral
-            self.xi = self.xi * 0.9995 + f * self.y_mean * dt;
+            self.xi = self.xi * self.xi_leak + f * self.y_mean * dt;
             *x = self.xi;
         }
         for (bank, zone) in self.banks.iter_mut().zip(zones.iter_mut()) {
@@ -1326,14 +1340,14 @@ mod tests {
         assert!(rms(&hard[40_000..]) < 0.3 * rms(&hard[..4800]), "it decays");
     }
 
-    /// Energy the free strings give back after a C3 burst played elsewhere.
-    fn sympathy(m: &PianoModel, lifted: bool) -> f32 {
+    /// Energy the free strings give back after a burst of `key` played elsewhere.
+    fn sympathy(m: &PianoModel, key: u8, damper: f32) -> f32 {
         let board = Board::new(m);
         let mut s = Sympathetic::default();
         s.prepare(48_000.0);
         s.tune(m, &board, 1.0, 1.0, 1.0, 0);
-        s.set_dampers(m, |_| if lifted { 0.0 } else { 1.0 });
-        let x = bridge_force(m, &board, 48, 0.8, 48_000.0, 4_800);
+        s.set_dampers(m, |_| damper);
+        let x = bridge_force(m, &board, key, 0.8, 48_000.0, 4_800);
         let mut zones = [[0.0f32; MAX_CHUNK]; ZONES];
         let mut energy = 0.0;
         for block in 0..400 {
@@ -1359,19 +1373,19 @@ mod tests {
             duplex: 0.0,
             ..model::concert_grand()
         };
-        let (up, down) = (sympathy(&m, true), sympathy(&m, false));
+        let (up, down) = (sympathy(&m, 48, 0.0), sympathy(&m, 48, 1.0));
         assert!(up > 0.0 && up.is_finite());
         assert!(up > 100.0 * down, "{up} vs {down}");
     }
 
     #[test]
-    fn the_duplex_rings_with_the_dampers_down() {
+    fn the_duplex_rings_when_every_string_is_silenced() {
         let with = model::concert_grand();
         let without = PianoModel {
             duplex: 0.0,
             ..with.clone()
         };
-        let (a, b) = (sympathy(&with, false), sympathy(&without, false));
+        let (a, b) = (sympathy(&with, 84, 2.0), sympathy(&without, 84, 2.0));
         assert!(a.is_finite() && a > 2.0 * b, "{a} vs {b}");
     }
 

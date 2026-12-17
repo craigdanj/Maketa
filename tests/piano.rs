@@ -329,3 +329,22 @@ fn keys_are_evenly_voiced() {
         );
     }
 }
+
+#[test]
+fn the_pedal_lets_the_other_strings_ring_along() {
+    let tail = |pedal: bool| {
+        let mut p = dry();
+        let mut events = vec![note_on(10, 60, 0.7)];
+        if pedal {
+            events.insert(0, cc(0, 64, 1.0));
+        }
+        let out = render(&mut p, SR, 256, 96_000, &events);
+        rms(&out[0][48_000..])
+    };
+    let (up, down) = (tail(false), tail(true));
+    let db = 20.0 * (down / up).log10();
+    assert!(
+        (3.0..12.0).contains(&db),
+        "pedal adds {db} dB after a second"
+    );
+}
