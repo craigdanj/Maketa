@@ -1069,9 +1069,17 @@ pub struct Sympathetic {
 /// Partials per sympathetic string.
 const SYM_PARTIALS: usize = 12;
 
+/// Partials per duplex segment.
+const DUPLEX_PARTIALS: usize = 3;
+
+/// Where the treble's fully open duplex starts, and how much of it rings
+/// below that.
+const DUPLEX_TREBLE: f32 = 64.0;
+const DUPLEX_TENOR: f64 = 0.2;
+
 impl Default for Sympathetic {
     fn default() -> Self {
-        let per_zone = 128 * SYM_PARTIALS / ZONES + 64;
+        let per_zone = 128 * (SYM_PARTIALS + DUPLEX_PARTIALS) / ZONES + 64;
         Self {
             banks: std::array::from_fn(|_| Bank::with_capacity(per_zone)),
             keys: Vec::new(),
@@ -1161,6 +1169,40 @@ impl Sympathetic {
                 );
             }
             self.keys.push((zone, start..bank.len()));
+
+            // the duplex: the short lengths of the same wire beyond the
+            // bridge, left free to ring (no damper reaches them). Each is
+            // cut to sound near a harmonic of its string, never exactly.
+            if model.duplex > 0.0 && k >= model.duplex_from {
+                let mut rng = Rng::new(model.board.seed as u32 * 977 + key as u32 * 131 + 3);
+                let harmonic = [3.0, 4.0, 5.0, 6.0][(rng.uniform() * 3.999) as usize];
+                let detune = 1.0 + 0.035 * rng.bipolar() as f64;
+                let length = spec.length / (harmonic * detune);
+                let fd = f1 * harmonic * detune;
+                let dmass = spec.mu_core * length / 2.0;
+                let couple = spec.impedance * 2.0 * fd;
+                // below the treble the duplex is usually partly muted with cloth
+                let amount =
+                    model.duplex as f64 * if k < DUPLEX_TREBLE { DUPLEX_TENOR } else { 1.0 };
+                for n in 1..=DUPLEX_PARTIALS {
+                    let f = fd * n as f64;
+                    if f > 0.45 * sr as f64 || f > 12_000.0 {
+                        break;
+                    }
+                    let w = 2.0 * std::f64::consts::PI * f;
+                    let sigma = sigma0 + model.hf_loss_at(k) as f64 * (f * 1e-3).powi(2);
+                    let y = board.admittance(k as f64, f).scale(couple);
+                    let bridge = spec.tension * n as f64 * std::f64::consts::PI / length;
+                    let inj = amount * bridge * bridge / (dmass * w) / sr as f64;
+                    bank.push(
+                        C64::new(-sigma, w) - y,
+                        sr,
+                        C64::new(1.0, 0.0),
+                        C64::default(),
+                        C64::new(inj, 0.0),
+                    );
+                }
+            }
         }
         for b in &mut self.banks {
             // their output weights are 1: nothing to fold but the flag
@@ -1181,8 +1223,9 @@ impl Sympathetic {
             let k = key as f32;
             let wanted = engage(key);
             // keys sounding as voices are muted here; the top keys have no dampers
+            // (their strings are the voice's own: silence them here)
             let e = if wanted > 1.5 {
-                30.0
+                2000.0
             } else if k >= model.undamped_from {
                 0.0
             } else {
@@ -1283,38 +1326,53 @@ mod tests {
         assert!(rms(&hard[40_000..]) < 0.3 * rms(&hard[..4800]), "it decays");
     }
 
+    /// Energy the free strings give back after a C3 burst played elsewhere.
+    fn sympathy(m: &PianoModel, lifted: bool) -> f32 {
+        let board = Board::new(m);
+        let mut s = Sympathetic::default();
+        s.prepare(48_000.0);
+        s.tune(m, &board, 1.0, 1.0, 1.0, 0);
+        s.set_dampers(m, |_| if lifted { 0.0 } else { 1.0 });
+        let x = bridge_force(m, &board, 48, 0.8, 48_000.0, 4_800);
+        let mut zones = [[0.0f32; MAX_CHUNK]; ZONES];
+        let mut energy = 0.0;
+        for block in 0..400 {
+            let mut drive = [0.0f32; MAX_CHUNK];
+            for (i, d) in drive.iter_mut().enumerate() {
+                *d = x.get(block * MAX_CHUNK + i).copied().unwrap_or(0.0);
+            }
+            for z in &mut zones {
+                z.fill(0.0);
+            }
+            let [a, b, c] = &mut zones;
+            s.process(&drive, 1.0, &mut [&mut a[..], &mut b[..], &mut c[..]]);
+            if block > 200 {
+                energy += zones.iter().flatten().map(|v| v * v).sum::<f32>();
+            }
+        }
+        energy
+    }
+
     #[test]
     fn sympathetic_strings_ring_only_with_dampers_up() {
-        let m = model::concert_grand();
-        let board = Board::new(&m);
-        let ring = |lifted: bool| {
-            let mut s = Sympathetic::default();
-            s.prepare(48_000.0);
-            s.tune(&m, &board, 1.0, 1.0, 1.0, 0);
-            s.set_dampers(&m, |_| if lifted { 0.0 } else { 1.0 });
-            // a burst of a C3 played elsewhere
-            let x = bridge_force(&m, &board, 48, 0.8, 48_000.0, 4_800);
-            let mut zones = [[0.0f32; MAX_CHUNK]; ZONES];
-            let mut energy = 0.0;
-            for block in 0..400 {
-                let mut drive = [0.0f32; MAX_CHUNK];
-                for (i, d) in drive.iter_mut().enumerate() {
-                    *d = x.get(block * MAX_CHUNK + i).copied().unwrap_or(0.0);
-                }
-                for z in &mut zones {
-                    z.fill(0.0);
-                }
-                let [a, b, c] = &mut zones;
-                s.process(&drive, 1.0, &mut [&mut a[..], &mut b[..], &mut c[..]]);
-                if block > 200 {
-                    energy += zones.iter().flatten().map(|v| v * v).sum::<f32>();
-                }
-            }
-            energy
+        let m = PianoModel {
+            duplex: 0.0,
+            ..model::concert_grand()
         };
-        let (up, down) = (ring(true), ring(false));
+        let (up, down) = (sympathy(&m, true), sympathy(&m, false));
         assert!(up > 0.0 && up.is_finite());
         assert!(up > 100.0 * down, "{up} vs {down}");
+    }
+
+    #[test]
+    fn the_duplex_rings_with_the_dampers_down() {
+        let with = model::concert_grand();
+        let without = PianoModel {
+            duplex: 0.0,
+            ..with.clone()
+        };
+        let (a, b) = (sympathy(&with, false), sympathy(&without, false));
+        assert!(a.is_finite() && a > 2.0 * b, "{a} vs {b}");
     }
 
     #[test]

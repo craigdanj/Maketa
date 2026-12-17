@@ -124,6 +124,10 @@ pub struct PianoModel {
     pub pedal_noise: f32,
     /// Level of the other strings ringing in sympathy.
     pub resonance: f32,
+    /// How freely the duplex (the short, undamped lengths of treble wire
+    /// beyond the bridge) rings along, and the lowest key that has one.
+    pub duplex: f32,
+    pub duplex_from: f32,
 
     // ---- sound ----
     /// Stereo spread of the keyboard across the board (0..1).
@@ -330,6 +334,8 @@ pub fn concert_grand() -> PianoModel {
         release_noise: 0.5,
         pedal_noise: 0.5,
         resonance: 1.0,
+        duplex: 1.0,
+        duplex_from: 46.0,
         key_spread: 0.55,
         level_db: 0.0,
         board: BoardSpec {
@@ -567,6 +573,8 @@ impl PianoModel {
             ("release_noise", &mut self.release_noise),
             ("pedal_noise", &mut self.pedal_noise),
             ("resonance", &mut self.resonance),
+            ("duplex", &mut self.duplex),
+            ("duplex_from", &mut self.duplex_from),
             ("key_spread", &mut self.key_spread),
             ("level_db", &mut self.level_db),
             ("board_seed", &mut board.seed),
@@ -670,6 +678,7 @@ impl PianoModel {
             model.hammer_k_slope_treble -= 3.0 * model.hammer_p_slope;
             model.coupling_bass = 0.0;
             model.hf_loss_bass = 0.0;
+            model.duplex = 0.0;
         }
         if knock_rate > 0 && !knock.is_empty() {
             model.knock_sample = Some(Arc::new(KnockSample {
@@ -756,6 +765,7 @@ mod tests {
         assert!((m.hammer_k_slope_treble + 0.09).abs() < 1e-6);
         assert_eq!(m.coupling_bass, 0.0);
         assert_eq!(m.hf_loss_bass, 0.0);
+        assert_eq!(m.duplex, 0.0);
     }
 
     #[test]

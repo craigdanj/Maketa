@@ -52,7 +52,7 @@ const VOICES: usize = 64;
 const CUSTOM_IDLE: &str = "No recording loaded (plays the Concert Grand)";
 /// Output gain from bridge force, so a mezzo-forte middle C sits well below
 /// full scale.
-const NOTE_LEVEL: f32 = 0.0068;
+const NOTE_LEVEL: f32 = 0.0055;
 
 /// Which piano plays.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
