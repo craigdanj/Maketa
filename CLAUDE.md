@@ -38,7 +38,10 @@ sympathetic strings, mics, room).
 - `src/analysis.rs` — `piano-analyze`: fits a piano to recordings by
   playing the model and comparing (sustain, coupling, hammer stiffness per
   register, timbre per key, recorded knock).
-- `src/mics.rs`, `src/lib.rs` (plugin, params, editor).
+- `src/mics.rs`, `src/lib.rs` (plugin, params).
+- `src/ui/` — the crug front panel (shown as "Maketa"); `src/status.rs`
+  feeds it levels, keys and pedals. `cargo run --release --example
+  screenshot -- out.ppm` renders it without a host.
 
 ## Comparing with recordings (`tools/compare/`)
 

@@ -27,14 +27,12 @@ pub mod engine;
 pub mod mics;
 pub mod model;
 pub mod physics;
+pub mod status;
+pub mod ui;
 
 use body::Body;
 use engine::{MAX_CHUNK, PianoVoice, PlayContext, Rng, Sympathetic, ZONES};
 use ichos::dsp::{Reverb, Smoother, db_to_gain};
-use ichos::gui::{
-    FileDialog, Keyboard, PresetBar, cpu_meter, create_editor, egui, file_slot, param_choice,
-    param_slider, undo_buttons,
-};
 use ichos::prelude::*;
 use ichos::voices::{Stealing, Voice, VoiceConfig, Voices};
 use ichos::{
@@ -366,6 +364,8 @@ pub struct IchosPiano {
     keyboard_tx: Arc<Mutex<EventSender>>,
     keyboard_rx: EventReceiver,
     snap: bool,
+    /// Levels, keys and pedals for the panel.
+    status: Arc<status::Status>,
 }
 
 impl std::fmt::Debug for IchosPiano {
@@ -423,6 +423,7 @@ impl Default for IchosPiano {
             keyboard_tx: Arc::new(Mutex::new(tx)),
             keyboard_rx: rx,
             snap: true,
+            status: Arc::new(status::Status::default()),
         }
     }
 }
@@ -445,6 +446,32 @@ impl IchosPiano {
         self.voices.voices_mut().map(|v| v.modes()).sum()
     }
 
+    /// Follows the sustain (CC 64) and soft (CC 67) pedals; returns how
+    /// loud the dampers' thump is when the sustain pedal moves.
+    fn pedal_event(&mut self, kind: &EventKind) -> Option<f32> {
+        let EventKind::ControlChange { cc, value, .. } = *kind else {
+            return None;
+        };
+        match cc {
+            64 => {
+                let was_down = self.sustain_pedal >= 0.5;
+                self.sustain_pedal = value;
+                // lifting the dampers is louder than letting them land
+                (was_down != (value >= 0.5)).then_some(if value >= 0.5 { 0.004 } else { 0.0025 })
+            }
+            67 => {
+                self.soft_pedal = value >= 0.5;
+                None
+            }
+            120 | 121 | 123 => {
+                self.sustain_pedal = 0.0;
+                self.soft_pedal = false;
+                None
+            }
+            _ => None,
+        }
+    }
+
     fn note_event(&mut self, kind: &EventKind) {
         match *kind {
             EventKind::NoteOn { key, .. } => self.keys_down[key as usize & 127] = true,
@@ -456,7 +483,7 @@ impl IchosPiano {
 
 impl Plugin for IchosPiano {
     const INFO: PluginInfo = PluginInfo {
-        name: "Ichos Piano",
+        name: "Maketa",
         vendor: "Ichos",
         id: "dev.ichos.piano",
         version: env!("CARGO_PKG_VERSION"),
@@ -559,8 +586,13 @@ impl Plugin for IchosPiano {
         if self.bodies.is_empty() {
             return ProcessStatus::Error("not prepared");
         }
+        let mut pedal_hit = None;
+        // the panel's notes and pedals, then the host's
         while let Some(event) = self.keyboard_rx.try_recv() {
             self.note_event(&event);
+            if let Some(hit) = self.pedal_event(&event) {
+                pedal_hit = Some(hit);
+            }
             self.voices.handle(&event);
         }
         if let Some(next) = self.receiver.try_recv() {
@@ -569,28 +601,14 @@ impl Plugin for IchosPiano {
             }
             self.current = usize::MAX;
         }
-        let mut pedal_hit = None;
         for e in context.events.iter() {
             self.note_event(&e.kind);
-            if let EventKind::ControlChange { cc, value, .. } = e.kind {
-                match cc {
-                    64 => {
-                        let was_down = self.sustain_pedal >= 0.5;
-                        self.sustain_pedal = value;
-                        if was_down != (value >= 0.5) {
-                            // lifting the dampers is louder than letting them land
-                            pedal_hit = Some(if value >= 0.5 { 0.004 } else { 0.0025 });
-                        }
-                    }
-                    67 => self.soft_pedal = value >= 0.5,
-                    120 | 121 | 123 => {
-                        self.sustain_pedal = 0.0;
-                        self.soft_pedal = false;
-                    }
-                    _ => {}
-                }
+            if let Some(hit) = self.pedal_event(&e.kind) {
+                pedal_hit = Some(hit);
             }
         }
+        self.status.set_keys(&self.keys_down);
+        self.status.set_pedals(self.sustain_pedal, self.soft_pedal);
 
         let p = &*self.params;
         let choice = p.piano.value();
@@ -764,6 +782,7 @@ impl Plugin for IchosPiano {
         }
         self.voices
             .take_note_ends(context.output_events, frames.saturating_sub(1) as u32);
+        self.status.record(&ol[..frames], &or[..frames]);
 
         let channels = buffer.channel_count();
         let mut outs = buffer.channels_mut();
@@ -782,86 +801,15 @@ impl Plugin for IchosPiano {
     }
 
     fn editor(&mut self) -> Option<Box<dyn Editor>> {
-        let view = View {
-            params: self.params.clone(),
-            shared: self.shared.clone(),
-            dialog: FileDialog::new("Load a fitted piano").filter("Ichos piano", &["ichospiano"]),
-            presets: PresetBar::new(PresetLibrary::new(&Self::INFO, Self::factory_presets())),
-            keyboard_tx: self.keyboard_tx.clone(),
-            keyboard: Keyboard::default(),
-        };
-        Some(create_editor((680, 600), view, |ui, v| {
-            ui.horizontal(|ui| {
-                ui.heading(Self::INFO.name);
-                undo_buttons(ui, &*v.params);
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    cpu_meter(ui);
-                });
-            });
-            v.presets.show(ui, &*v.params, None);
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                param_choice(ui, &v.params.piano);
-                param_slider(ui, &v.params.volume);
-            });
-            if v.params.piano.value() == Piano::Custom {
-                ui.horizontal(|ui| {
-                    if let Some(path) =
-                        file_slot(ui, &mut v.dialog, &v.shared.status(), CUSTOM_IDLE)
-                    {
-                        v.shared.request(Some(path));
-                    }
-                });
-                if matches!(v.shared.status(), LoadStatus::Loading(_)) {
-                    ui.ctx()
-                        .request_repaint_after(std::time::Duration::from_millis(50));
-                }
-                ui.small("Make a fitted piano from your recordings with the piano-analyze tool.");
-            }
-            ui.add_space(8.0);
-            ui.horizontal_top(|ui| {
-                ui.vertical(|ui| {
-                    ui.strong("Hammers & touch");
-                    param_slider(ui, &v.params.brightness);
-                    param_slider(ui, &v.params.dynamics);
-                    param_slider(ui, &v.params.touch);
-                    param_slider(ui, &v.params.mechanics);
-                });
-                ui.separator();
-                ui.vertical(|ui| {
-                    ui.strong("Strings & tuning");
-                    param_slider(ui, &v.params.sustain);
-                    param_slider(ui, &v.params.unison);
-                    param_slider(ui, &v.params.stretch);
-                    param_slider(ui, &v.params.resonance);
-                    param_slider(ui, &v.params.tune);
-                });
-                ui.separator();
-                ui.vertical(|ui| {
-                    ui.strong("Body & room");
-                    param_choice(ui, &v.params.mic);
-                    param_slider(ui, &v.params.soundboard);
-                    param_slider(ui, &v.params.width);
-                    param_slider(ui, &v.params.room);
-                    param_slider(ui, &v.params.room_size);
-                });
-            });
-            ui.add_space(8.0);
-            ui.label("Play with the mouse, a MIDI keyboard, or A–L on your keyboard (Z / X change octave). Sustain pedal: CC 64, soft pedal: CC 67.");
-            if let Ok(mut tx) = v.keyboard_tx.lock() {
-                v.keyboard.show(ui, &mut tx);
-            }
-        }))
+        let library = PresetLibrary::new(&Self::INFO, Self::factory_presets());
+        Some(ui::editor(ui::Panel::new(
+            self.params.clone(),
+            self.shared.clone(),
+            self.status.clone(),
+            self.keyboard_tx.clone(),
+            library,
+        )))
     }
-}
-
-struct View {
-    params: Arc<PianoParams>,
-    shared: Arc<Shared>,
-    dialog: FileDialog,
-    presets: PresetBar,
-    keyboard_tx: Arc<Mutex<EventSender>>,
-    keyboard: Keyboard,
 }
 
 ichos::clap::export_clap!(IchosPiano);
