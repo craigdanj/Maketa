@@ -343,7 +343,10 @@ pub fn concert_grand() -> PianoModel {
         triple_strings_from: 45.0,
         stretch: 1.0,
         coupling: 1.6,
-        coupling_bass: 1.0,
+        // 0: with the sympathetic strings no longer leaking the bass's
+        // fundamentals back, the bass's body falls away as fast as the
+        // recordings' without any extra coupling
+        coupling_bass: 0.0,
         polarization: 0.08,
         longitudinal: 1.0,
         strike: 0.118,
