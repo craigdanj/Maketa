@@ -1066,14 +1066,15 @@ pub struct Sympathetic {
     keys: Vec<(usize, std::ops::Range<usize>)>,
     /// Each key's current damper setting.
     damper: [f32; 128],
-    /// Bridge displacement (integrated velocity) driving the strings.
+    /// Bridge velocity (high-passed) driving the strings.
     xi: f32,
     sample_rate: f32,
     /// Bridge admittance used to turn force into bridge velocity.
     y_mean: f32,
-    /// Leak of the bridge-displacement integral: below the board's lowest
+    /// The high-pass on the bridge's velocity: below the board's lowest
     /// mode it is stiff, so its motion stops growing as the pitch falls.
     xi_leak: f32,
+    v_prev: f32,
     built_for: (f32, f32, f32, usize),
 }
 
@@ -1108,6 +1109,7 @@ impl Default for Sympathetic {
             sample_rate: 48_000.0,
             y_mean: 1e-3,
             xi_leak: 0.9995,
+            v_prev: 0.0,
             built_for: (0.0, 0.0, 0.0, usize::MAX),
         }
     }
@@ -1186,7 +1188,7 @@ impl Sympathetic {
                     sr,
                     C64::new(1.0, 0.0),
                     C64::default(),
-                    C64::new(inj, 0.0),
+                    by_velocity(inj, w),
                 );
             }
             self.keys.push((zone, start..bank.len()));
@@ -1225,7 +1227,7 @@ impl Sympathetic {
                         sr,
                         C64::new(1.0, 0.0),
                         C64::default(),
-                        C64::new(inj, 0.0),
+                        by_velocity(inj, w),
                     );
                 }
             }
@@ -1262,7 +1264,14 @@ impl Sympathetic {
                 continue;
             }
             self.damper[key] = e;
-            let sigma = e * LN_1000 / model.damper_t60(k);
+            // a sounding key's strings are silenced outright: damped very
+            // hard, a mode stops ringing but still lets the bridge's motion
+            // through
+            let sigma = if e > 1.5 {
+                f32::INFINITY
+            } else {
+                e * LN_1000 / model.damper_t60(k)
+            };
             self.banks[*zone].set_damping(range.clone(), sr, |_| sigma);
         }
     }
@@ -1275,10 +1284,13 @@ impl Sympathetic {
         }
         let n = drive.len().min(MAX_CHUNK);
         let mut xi = [0.0f32; MAX_CHUNK];
-        let dt = 1.0 / self.sample_rate;
         for (x, &f) in xi[..n].iter_mut().zip(drive) {
-            // bridge velocity = force × admittance; displacement its integral
-            self.xi = self.xi * self.xi_leak + f * self.y_mean * dt;
+            // bridge velocity = force × admittance, high-passed at the
+            // board's lowest mode: below it the board is stiff, so loud
+            // bass notes don't shake every string at once
+            let v = f * self.y_mean;
+            self.xi = self.xi_leak * (self.xi + v - self.v_prev);
+            self.v_prev = v;
             *x = self.xi;
         }
         for (bank, zone) in self.banks.iter_mut().zip(zones.iter_mut()) {
@@ -1299,7 +1311,17 @@ impl Sympathetic {
             }
         }
         self.xi = 0.0;
+        self.v_prev = 0.0;
     }
+}
+
+/// A mode's drive from the bridge's velocity, for `inj` per unit of its
+/// displacement: the same at the mode's own frequency `w`, a quarter cycle
+/// on (displacement = velocity / iω). Driven by displacement instead, every
+/// mode also follows slow motion far below its pitch, and summed over a
+/// thousand of them that fed bass notes' own fundamentals back to the board.
+fn by_velocity(inj: f64, w: f64) -> C64 {
+    C64::new(0.0, -inj / w)
 }
 
 #[cfg(test)]
