@@ -801,14 +801,24 @@ impl Plugin for IchosPiano {
     }
 
     fn editor(&mut self) -> Option<Box<dyn Editor>> {
-        let library = PresetLibrary::new(&Self::INFO, Self::factory_presets());
-        Some(ui::editor(ui::Panel::new(
+        let library = || PresetLibrary::new(&Self::INFO, Self::factory_presets());
+        let fallback = ui::editor(ui::Panel::new(
             self.params.clone(),
             self.shared.clone(),
             self.status.clone(),
             self.keyboard_tx.clone(),
-            library,
-        )))
+            library(),
+        ));
+        Some(ui::vello::editor(
+            ui::vello::Panel::new(
+                self.params.clone(),
+                self.shared.clone(),
+                self.status.clone(),
+                self.keyboard_tx.clone(),
+                library(),
+            ),
+            fallback,
+        ))
     }
 }
 

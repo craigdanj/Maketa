@@ -351,11 +351,11 @@ fn find_partials(mags: &[f32], bin_hz: f32, f_guess: f32, sr: f32) -> Option<(Pe
                     (n * n, (f as f64 / n).powi(2), (m as f64).sqrt())
                 })
                 .collect();
-            if let Some((a, s)) = fit_line(&pts) {
-                if a > 0.0 {
-                    f0 = a.sqrt() as f32;
-                    b = (s / a).clamp(0.0, 0.05) as f32;
-                }
+            if let Some((a, s)) = fit_line(&pts)
+                && a > 0.0
+            {
+                f0 = a.sqrt() as f32;
+                b = (s / a).clamp(0.0, 0.05) as f32;
             }
         }
     }
@@ -857,10 +857,10 @@ pub fn fit_model(base: &PianoModel, name: &str, notes: &[NoteFit]) -> PianoModel
 
     // beat rates read off a few seconds are too rough to trust over the
     // base piano's unison tuning unless they agree across notes
-    if notes.len() >= 3 {
-        if let Some(v) = med(&|n| n.unison_cents) {
-            m.unison_cents = within(v, base.unison_cents, 2.0);
-        }
+    if notes.len() >= 3
+        && let Some(v) = med(&|n| n.unison_cents)
+    {
+        m.unison_cents = within(v, base.unison_cents, 2.0);
     }
     if let Some(v) = med(&|n| Some(n.strike)) {
         m.strike = v;
@@ -881,10 +881,10 @@ pub fn fit_model(base: &PianoModel, name: &str, notes: &[NoteFit]) -> PianoModel
             .collect();
         let spread = pts.iter().map(|p| p.0).fold(f64::MIN, f64::max)
             - pts.iter().map(|p| p.0).fold(f64::MAX, f64::min);
-        if spread > 2.0 {
-            if let Some((_, s)) = fit_line(&pts) {
-                m.stretch = (s as f32).clamp(0.0, 3.0);
-            }
+        if spread > 2.0
+            && let Some((_, s)) = fit_line(&pts)
+        {
+            m.stretch = (s as f32).clamp(0.0, 3.0);
         }
     }
     // the knock of the note nearest middle C

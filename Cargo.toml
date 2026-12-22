@@ -4,7 +4,7 @@ description = "A modelled acoustic piano: six pianos, plus pianos fitted to your
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
-rust-version = "1.85"
+rust-version = "1.89"
 authors = ["CJ"]
 publish = false
 default-run = "ichos-piano"
@@ -21,7 +21,7 @@ name = "piano-analyze"
 path = "src/bin/piano-analyze.rs"
 
 [dependencies]
-ichos = { path = "../Ichos/crates/ichos", features = ["clap", "vst3", "lv2"] }
+ichos = { path = "../Ichos/crates/ichos", features = ["clap", "vst3", "lv2", "vello"] }
 crug = { path = "../crug" }
 
 [lints.rust]
@@ -51,7 +51,3 @@ vendor = "Ichos"
 au-type = "aumu"
 au-subtype = "Pian"
 au-manufacturer = "Ichs"
-
-[dev-dependencies]
-# only for examples/screenshot.rs, which renders the panel to a PPM file
-eframe = { version = "0.38", default-features = false, features = ["default_fonts", "glow"] }

@@ -39,9 +39,11 @@ sympathetic strings, mics, room).
   playing the model and comparing (sustain, coupling, hammer stiffness per
   register, timbre per key, recorded knock).
 - `src/mics.rs`, `src/lib.rs` (plugin, params).
-- `src/ui/` — the crug front panel (shown as "Maketa"); `src/status.rs`
-  feeds it levels, keys and pedals. `cargo run --release --example
-  screenshot -- out.ppm` renders it without a host.
+- `src/ui/vello.rs` — the front panel ("Maketa"), drawn with Vello
+  (`ichos::vello`); `src/ui/mod.rs` is the crug (egui) panel it falls back
+  to without a GPU. `src/status.rs` feeds both levels, keys and pedals.
+  `cargo run --release --example screenshot -- out.png` renders the Vello
+  panel without a host (the egui preset bar/undo/CPU are left out).
 
 ## Comparing with recordings (`tools/compare/`)
 

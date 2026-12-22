@@ -1,7 +1,8 @@
-//! The piano's front panel, built with crug's skeuomorphic skin on the
-//! graphite palette: machined pods, sculpted knobs and an 88-key keyboard.
+//! The piano's front panel built with crug (egui): the fallback for the
+//! Vello panel in [`vello`], for machines where Vello can't run.
 
 pub mod controls;
+pub mod vello;
 
 use crate::mics::Mic;
 use crate::status::Status;
