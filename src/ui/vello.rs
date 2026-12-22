@@ -20,6 +20,9 @@ use std::sync::Mutex;
 /// Window size (logical pixels).
 pub const SIZE: (u32, u32) = (1200, 660);
 
+/// The smallest the window can be scaled to, as a fraction of [`SIZE`].
+const MIN_SCALE: f32 = 0.75;
+
 /// Accents: ivory-gold for the piano, steel blue for the strings, sage for
 /// the room, ember for the pedals.
 const GOLD: Color32 = Color32::from_rgb(0xE8, 0xC1, 0x7A);
@@ -623,6 +626,8 @@ fn mic_hint(mic: Mic) -> &'static str {
 pub fn editor(panel: Panel, fallback: Box<dyn Editor>) -> Box<dyn Editor> {
     VelloEditor::new(SIZE, panel, |ui, panel| panel.show(ui))
         .with_theme(theme())
+        // Drag the window's corner to scale the whole panel, down to 75%.
+        .with_scaling(MIN_SCALE)
         .with_fallback(fallback)
         .boxed()
 }

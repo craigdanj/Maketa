@@ -3,6 +3,8 @@
 A physically modelled acoustic piano built on [Ichos](https://github.com/craigdanj/Ichos).
 It runs as a standalone app and as a CLAP, VST3 or LV2 plugin. It uses no
 samples: every note is simulated from a physical description of the piano.
+The window is resizable: drag its corner and the whole panel scales to fit,
+keeping its shape, down to 75% of its full size.
 
 ## Pianos
 
