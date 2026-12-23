@@ -224,6 +224,10 @@ impl Panel {
         let module = Module::new("PIANO").show(ui, rect);
         let (choice, below) = layout::split_top(module.body, 34.0, 14.0);
         segmented_param(ui, &p.piano, &PIANOS, choice, GOLD);
+        ui.tooltip(
+            choice,
+            "The piano to play. Custom loads one fitted to your own recordings",
+        );
         let piano = p.piano.value();
         let theme = ui.theme().clone();
         let dim = theme.typography.label().color(theme.palette.text_dim);
@@ -257,11 +261,13 @@ impl Panel {
             .arc(true)
             .accent(GOLD)
             .label("VOLUME")
+            .tooltip("Output level")
             .show_labelled(ui, cells[0]);
         Knob::value(&mut self.velocity, 0.1..=1.0)
             .arc(true)
             .accent(GOLD)
             .label("KEY VEL")
+            .tooltip("How hard notes play from the mouse and the computer keyboard")
             .default_value(0.7)
             .formatter(|v| format!("{:.0}%", v * 100.0))
             .show_labelled(ui, cells[1]);
@@ -283,10 +289,26 @@ impl Panel {
             ui,
             knobs,
             &[
-                (&p.brightness as &dyn Param, "HARDNESS"),
-                (&p.dynamics as &dyn Param, "DYNAMICS"),
-                (&p.touch as &dyn Param, "TOUCH"),
-                (&p.mechanics as &dyn Param, "ACTION"),
+                (
+                    &p.brightness as &dyn Param,
+                    "HARDNESS",
+                    "How hard the hammer felt is: harder felt sounds brighter and more percussive",
+                ),
+                (
+                    &p.dynamics as &dyn Param,
+                    "DYNAMICS",
+                    "How far apart soft and loud notes are in level",
+                ),
+                (
+                    &p.touch as &dyn Param,
+                    "TOUCH",
+                    "How strongly loudness and brightness follow how hard you play",
+                ),
+                (
+                    &p.mechanics as &dyn Param,
+                    "ACTION",
+                    "Key, hammer and damper noises from the mechanism",
+                ),
             ],
             GOLD,
         );
@@ -305,12 +327,36 @@ impl Panel {
             ui,
             knobs,
             &[
-                (&p.sustain as &dyn Param, "SUSTAIN"),
-                (&p.unison as &dyn Param, "UNISON"),
-                (&p.stretch as &dyn Param, "STRETCH"),
-                (&p.resonance as &dyn Param, "RESONANCE"),
-                (&p.soundboard as &dyn Param, "BOARD"),
-                (&p.tune as &dyn Param, "A4"),
+                (
+                    &p.sustain as &dyn Param,
+                    "SUSTAIN",
+                    "How long notes ring before they fade",
+                ),
+                (
+                    &p.unison as &dyn Param,
+                    "UNISON",
+                    "Detuning between the two or three strings of each note: more gives a livelier, chorused sound",
+                ),
+                (
+                    &p.stretch as &dyn Param,
+                    "STRETCH",
+                    "Stretch tuning: high notes tuned a little sharp and low notes a little flat, as a real piano is tuned",
+                ),
+                (
+                    &p.resonance as &dyn Param,
+                    "RESONANCE",
+                    "Other strings ringing along in sympathy, more with the sustain pedal down",
+                ),
+                (
+                    &p.soundboard as &dyn Param,
+                    "BOARD",
+                    "How strongly the strings drive the soundboard: more is fuller and blooms faster but rings shorter",
+                ),
+                (
+                    &p.tune as &dyn Param,
+                    "A4",
+                    "Concert pitch: the frequency of the A above middle C",
+                ),
             ],
             STEEL,
         );
@@ -332,14 +378,27 @@ impl Panel {
             choice,
             SAGE,
         );
+        ui.tooltip(choice, "Where the microphones stand: close over the strings, at the player, or out in the hall");
         let (knobs, hint) = layout::split_bottom(rest, 16.0, 4.0);
         knob_row(
             ui,
             knobs,
             &[
-                (&p.width as &dyn Param, "WIDTH"),
-                (&p.room as &dyn Param, "ROOM"),
-                (&p.room_size as &dyn Param, "SIZE"),
+                (
+                    &p.width as &dyn Param,
+                    "WIDTH",
+                    "Stereo width of the microphones",
+                ),
+                (
+                    &p.room as &dyn Param,
+                    "ROOM",
+                    "How much of the room you hear",
+                ),
+                (
+                    &p.room_size as &dyn Param,
+                    "SIZE",
+                    "How large the room is, and so how long it rings",
+                ),
             ],
             SAGE,
         );
@@ -536,13 +595,14 @@ fn is_black(n: u8) -> bool {
 }
 
 /// Knobs for `params` side by side across `rect`.
-fn knob_row(ui: &mut Ui<'_>, rect: Rect, params: &[(&dyn Param, &str)], accent: Color32) {
+fn knob_row(ui: &mut Ui<'_>, rect: Rect, params: &[(&dyn Param, &str, &str)], accent: Color32) {
     let cells = layout::columns(rect, params.len(), 6.0);
-    for ((param, label), cell) in params.iter().zip(cells) {
+    for ((param, label, tip), cell) in params.iter().zip(cells) {
         Knob::new(*param)
             .arc(true)
             .accent(accent)
             .label(*label)
+            .tooltip(*tip)
             .show_labelled(ui, cell);
     }
 }
