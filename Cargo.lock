@@ -2017,6 +2017,10 @@ dependencies = [
 name = "ichos-vello"
 version = "0.2.0"
 dependencies = [
+ "accesskit",
+ "accesskit_macos",
+ "accesskit_unix",
+ "accesskit_windows",
  "ecolor",
  "egui",
  "egui-wgpu",
